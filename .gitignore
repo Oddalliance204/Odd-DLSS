@@ -1,10 +1,20 @@
-# Never commit extracted/proprietary NVIDIA weights, DLLs, or logs
-*.bpk
-*.bpm
-*.log
-*.pdb
+# Build outputs & intermediate artifacts
+build/
+out/
+third_party/
+*.cubin
+*.ptx
+*.res
 *.obj
 *.exp
 *.lib
+*.pdb
+*.log
 *.zip
-nvngx_dlss*.dll
+
+# Never commit compiled DLLs/EXEs or extracted/proprietary NVIDIA weights
+*.dll
+*.exe
+*.bpk
+*.bpm
+*.wgcm

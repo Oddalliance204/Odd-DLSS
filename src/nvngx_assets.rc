@@ -1,0 +1,7 @@
+#include "nvngx_assets.h"
+
+// Public weight-free build: embeds ONLY our compiled Blackwell SM 12.0 CUDA CUBINs.
+// Users extract preset_m.bpm and preset_k.bpk locally from their own nvngx_dlss.dll.
+IDR_CUBIN_M_EXACT  RCDATA "..\\build\\preset_m_sm120.cubin"
+IDR_CUBIN_M_FAST   RCDATA "..\\build\\preset_m_sm120_fast.cubin"
+IDR_CUBIN_K_FP8    RCDATA "..\\build\\preset_k_fp8_sm120.cubin"

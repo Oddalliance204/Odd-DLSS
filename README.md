@@ -63,3 +63,26 @@ Interleaved 3-run median GPU time vs Stock NVIDIA DLSS 4 Preset K (`310.9.1.0`):
 - **OptiScaler:** Recommended (`v0.9.5+` auto-loads local `nvngx.dll`).
 - **Single-player games only** — never drop unsigned DLLs into multiplayer/anti-cheat games.
 - **No NVIDIA weights redistributed** — weights are extracted automatically once on the user's own PC from their legally obtained `nvngx_dlss.dll` (`310.5+`) and cached in `%LOCALAPPDATA%\OddDLSS\`.
+
+---
+
+## Building from Source
+
+### Prerequisites
+- **Visual Studio 2022** (or Build Tools 2022) with **Desktop development with C++** (`cl`, `ml64`, `rc`, `link`)
+- **NVIDIA CUDA Toolkit 12.8+** (or 13.x) with `nvcc` and `ptxas` on `PATH` for `sm_120`
+- **NVIDIA DLSS SDK headers** (cloned locally, not redistributed in this MIT repo)
+
+### Build Steps
+```bat
+git clone https://github.com/Oddalliance204/Odd-DLSS.git
+cd Odd-DLSS
+git clone --depth 1 https://github.com/NVIDIA/DLSS third_party\DLSS
+build.bat
+```
+The compiled single-file proxy DLL is written to `out\nvngx.dll`.
+
+---
+
+## License
+MIT — see [LICENSE](LICENSE). This repository contains original C++/CUDA code only and redistributes zero proprietary NVIDIA binaries, SDK headers, or neural network weights.
