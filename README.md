@@ -1,19 +1,16 @@
 # Odd DLSS
 
-Faster **DLSS 4 Preset K** and **DLSS 4.5 Preset M** optimized specifically for **NVIDIA RTX 50-series (Blackwell / SM 12.0)** GPUs — drop-in `nvngx.dll` for D3D12 and D3D11 single-player games with OptiScaler.
+Faster **DLSS 4 Preset K** and **DLSS 4.5 Preset M** optimized specifically for **NVIDIA RTX 50-series (Blackwell / SM 12.0)** GPUs — **one single drop-in `nvngx.dll`** for D3D12 and D3D11 single-player games with OptiScaler.
 
-> **No NVIDIA weights are included.** You extract them locally on your PC from your own `nvngx_dlss.dll` (`310.5+`) in one drag-and-drop step.
+> **No NVIDIA weights are included.** On first launch, `nvngx.dll` automatically extracts and caches the model weights once locally from your own `nvngx_dlss.dll` (`310.5+`) into `%LOCALAPPDATA%\OddDLSS\` (~0.3 seconds). Every launch and every other game after that loads instantly from cache.
 
 ---
 
-## Quick Setup (3 Steps)
+## Quick Setup (2 Steps)
 
-1. **Download** `Odd-DLSS-v1.0.zip` from [Releases](../../releases) and unzip it **into your game folder** (next to `nvngx_dlss.dll` `310.5+` and OptiScaler) — or into its own folder with a copy of `nvngx_dlss.dll`.
-2. **Extract weights once:** **Double-click `extract_weights.bat`** *(auto-detects `nvngx_dlss.dll` in the same folder, or drag & drop `nvngx_dlss.dll` onto it)*.
-   - This creates `preset_k.bpk` and `preset_m.bpm` right next to `nvngx.dll`.
-3. **Play:**
-   - Keep **`nvngx.dll`**, **`preset_k.bpk`**, **`preset_m.bpm`**, and the game's original stock **`nvngx_dlss.dll`** in the game folder. *(You can delete `bpk_extract.exe`, `bpm_extract.exe`, and `extract_weights.bat` afterward if you want.)*
-   - Launch the game → press **`Insert`** (OptiScaler) → enable **Render Presets Override** → pick **Preset A**, **Preset N**, or **Preset O**.
+1. **Download** `Odd-DLSS-v1.0.zip` from [Releases](../../releases) and drop **`nvngx.dll`** into your game folder (next to the game `.exe`, OptiScaler, and stock `nvngx_dlss.dll` `310.5+`).
+   - **Keep the game's original `nvngx_dlss.dll` untouched.**
+2. **Launch the game** → press **`Insert`** (OptiScaler) → enable **Render Presets Override** → pick **Preset A**, **Preset N**, or **Preset O**.
    - *(On older OptiScaler versions, if `blackwell_nvngx.log` isn't created, set `NvngxPath=nvngx.dll` under `[Libraries]` in `OptiScaler.ini`.)*
 
 ---
@@ -65,4 +62,4 @@ Interleaved 3-run median GPU time vs Stock NVIDIA DLSS 4 Preset K (`310.9.1.0`):
 - **API:** DirectX 12 (`D3D12`) and DirectX 11 (`D3D11`).
 - **OptiScaler:** Recommended (`v0.9.5+` auto-loads local `nvngx.dll`).
 - **Single-player games only** — never drop unsigned DLLs into multiplayer/anti-cheat games.
-- **No NVIDIA weights redistributed** — all model files are extracted locally on the user's machine from their own legally obtained `nvngx_dlss.dll`.
+- **No NVIDIA weights redistributed** — weights are extracted automatically once on the user's own PC from their legally obtained `nvngx_dlss.dll` (`310.5+`) and cached in `%LOCALAPPDATA%\OddDLSS\`.
