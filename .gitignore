@@ -1,0 +1,10 @@
+# Never commit extracted/proprietary NVIDIA weights, DLLs, or logs
+*.bpk
+*.bpm
+*.log
+*.pdb
+*.obj
+*.exp
+*.lib
+*.zip
+nvngx_dlss*.dll
