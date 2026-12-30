@@ -4,18 +4,31 @@ cd /d "%~dp0"
 
 set "DLL=%~1"
 if "%DLL%"=="" (
+    if exist "%~dp0nvngx_dlss.dll" (
+        set "DLL=%~dp0nvngx_dlss.dll"
+        echo Auto-detected nvngx_dlss.dll in this folder!
+    )
+)
+
+if "%DLL%"=="" (
     echo ============================================================================
-    echo   Odd DLSS — Local Weight Extractor ^(Preset K + Preset M^)
+    echo   Odd DLSS - Local Weight Extractor ^(Preset K + Preset M^)
     echo ============================================================================
     echo.
-    echo Usage:
-    echo   Drag and drop your own nvngx_dlss.dll ^(DLSS 310.5 or newer^) onto this
-    echo   extract_weights.bat file, OR pass its path on the command line:
+    echo No nvngx_dlss.dll found in this folder.
+    echo Either:
+    echo   1. Copy nvngx_dlss.dll ^(310.5+^) into this folder and double-click again
+    echo   2. Drag and drop nvngx_dlss.dll onto extract_weights.bat
+    echo   3. Or drag nvngx_dlss.dll into this window now and press Enter:
     echo.
-    echo     extract_weights.bat "C:\path\to\nvngx_dlss.dll"
-    echo.
-    echo This creates preset_k.bpk and preset_m.bpm right next to nvngx.dll.
-    echo.
+    set /p "DLL=Path to nvngx_dlss.dll: "
+)
+
+:: Strip surrounding quotes if pasted/dragged into prompt
+set "DLL=%DLL:"=%"
+
+if "%DLL%"=="" (
+    echo ERROR: No file provided.
     pause
     exit /b 1
 )
@@ -26,6 +39,7 @@ if not exist "%DLL%" (
     exit /b 1
 )
 
+echo.
 echo === [1/2] Extracting Preset K weights ^(preset_k.bpk^) ===
 "%~dp0bpk_extract.exe" "%DLL%" "%~dp0preset_k.bpk"
 if errorlevel 1 (
@@ -46,7 +60,8 @@ if errorlevel 1 (
 echo.
 echo ============================================================================
 echo   SUCCESS! Created preset_k.bpk and preset_m.bpm next to nvngx.dll.
-echo   Copy nvngx.dll, preset_k.bpk, and preset_m.bpm to your game folder
-echo   ^(or set NvngxPath in OptiScaler.ini to this folder's nvngx.dll^).
+echo   Make sure nvngx.dll, preset_k.bpk, and preset_m.bpm are in your game
+echo   folder ^(keep stock nvngx_dlss.dll untouched^) and pick Preset A / N / O
+echo   in OptiScaler.
 echo ============================================================================
 pause

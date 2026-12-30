@@ -8,12 +8,11 @@ Faster **DLSS 4 Preset K** and **DLSS 4.5 Preset M** optimized specifically for 
 
 ## Quick Setup (3 Steps)
 
-1. **Download** `Odd-DLSS-v1.0.zip` from [Releases](../../releases) and unzip it.
-2. **Extract weights once:** Drag and drop your game's `nvngx_dlss.dll` (`310.5+`) onto **`extract_weights.bat`**.
+1. **Download** `Odd-DLSS-v1.0.zip` from [Releases](../../releases) and unzip it **into your game folder** (next to `nvngx_dlss.dll` `310.5+` and OptiScaler) — or into its own folder with a copy of `nvngx_dlss.dll`.
+2. **Extract weights once:** **Double-click `extract_weights.bat`** *(auto-detects `nvngx_dlss.dll` in the same folder, or drag & drop `nvngx_dlss.dll` onto it)*.
    - This creates `preset_k.bpk` and `preset_m.bpm` right next to `nvngx.dll`.
-3. **Copy into your game folder** (next to the game `.exe` and OptiScaler):
-   - Copy **`nvngx.dll`**, **`preset_k.bpk`**, and **`preset_m.bpm`** into the game folder.
-   - **Keep the game's original `nvngx_dlss.dll` untouched.**
+3. **Play:**
+   - Keep **`nvngx.dll`**, **`preset_k.bpk`**, **`preset_m.bpm`**, and the game's original stock **`nvngx_dlss.dll`** in the game folder. *(You can delete `bpk_extract.exe`, `bpm_extract.exe`, and `extract_weights.bat` afterward if you want.)*
    - Launch the game → press **`Insert`** (OptiScaler) → enable **Render Presets Override** → pick **Preset A**, **Preset N**, or **Preset O**.
    - *(On older OptiScaler versions, if `blackwell_nvngx.log` isn't created, set `NvngxPath=nvngx.dll` under `[Libraries]` in `OptiScaler.ini`.)*
 
