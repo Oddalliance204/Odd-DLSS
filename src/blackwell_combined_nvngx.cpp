@@ -1197,47 +1197,146 @@ struct DlssD3D12Instance {
     int frame_idx = 0;
     bool last_was_blackwell = false;
 
+    static const char* detect_preferred_arch_tag(bool& prefer_sm89) {
+        static std::once_flag s_once;
+        static bool s_prefer_sm89 = false;
+        static const char* s_tag = "SM 12.0 (Blackwell)";
+        std::call_once(s_once, []() {
+            char env_arch[32]{};
+            DWORD n = GetEnvironmentVariableA("ODD_DLSS_ARCH", env_arch, 32);
+            if (n > 0 && n < 32) {
+                if (_stricmp(env_arch, "sm89") == 0 || _stricmp(env_arch, "ada") == 0) {
+                    s_prefer_sm89 = true;
+                    s_tag = "SM 8.9 (Ada override)";
+                    log_msg("GPU arch override via ODD_DLSS_ARCH=%s -> SM 8.9 (Ada)", env_arch);
+                    return;
+                }
+                if (_stricmp(env_arch, "sm120") == 0 || _stricmp(env_arch, "blackwell") == 0) {
+                    s_prefer_sm89 = false;
+                    s_tag = "SM 12.0 (Blackwell override)";
+                    log_msg("GPU arch override via ODD_DLSS_ARCH=%s -> SM 12.0 (Blackwell)", env_arch);
+                    return;
+                }
+            }
+            HMODULE nv = GetModuleHandleA("nvapi64.dll");
+            if (!nv) nv = LoadLibraryA("nvapi64.dll");
+            if (!nv) return;
+            using PFN_QI = void*(__cdecl*)(uint32_t);
+            auto qi = reinterpret_cast<PFN_QI>(GetProcAddress(nv, "nvapi_QueryInterface"));
+            if (!qi) return;
+            struct NvArchInfo { uint32_t version, architecture_id, implementation_id, revision_id; };
+            auto NvInit   = reinterpret_cast<int(__cdecl*)()>(qi(0x0150E828u));
+            auto EnumPhys = reinterpret_cast<int(__cdecl*)(void**, uint32_t*)>(qi(0xE5AC921Fu));
+            auto GetArch  = reinterpret_cast<int(__cdecl*)(void*, NvArchInfo*)>(qi(0xD8265D24u));
+            if (!NvInit || !EnumPhys || !GetArch || NvInit() != 0) return;
+            void* gpus[64]{};
+            uint32_t cnt = 0;
+            if (EnumPhys(gpus, &cnt) != 0 || cnt == 0) return;
+            uint32_t best_arch = 0;
+            for (uint32_t i = 0; i < cnt && i < 64; ++i) {
+                NvArchInfo info{};
+                info.version = uint32_t(sizeof(NvArchInfo)) | (2u << 16);
+                int r = GetArch(gpus[i], &info);
+                if (r != 0) {
+                    info = {};
+                    info.version = uint32_t(sizeof(NvArchInfo)) | (1u << 16);
+                    r = GetArch(gpus[i], &info);
+                }
+                if (r == 0 && info.architecture_id > best_arch) best_arch = info.architecture_id;
+            }
+            // NV_GPU_ARCHITECTURE_AD100 = 0x190 (RTX 40 / Ada SM 8.9)
+            // NV_GPU_ARCHITECTURE_GB200 = 0x1B0+ (RTX 50 / Blackwell SM 12.0)
+            if (best_arch == 0x00000190u) {
+                s_prefer_sm89 = true;
+                s_tag = "SM 8.9 (Ada / RTX 40)";
+            } else if (best_arch >= 0x000001B0u) {
+                s_prefer_sm89 = false;
+                s_tag = "SM 12.0 (Blackwell / RTX 50)";
+            } else if (best_arch != 0) {
+                s_prefer_sm89 = true; // non-Blackwell GPU: try SM 8.9 first, then SM 12.0, else stock fallback
+                s_tag = "Unknown GPU arch";
+            }
+            log_msg("Detected NVIDIA GPU arch=0x%X -> preferred CUBIN target: %s", best_arch, s_tag);
+        });
+        prefer_sm89 = s_prefer_sm89;
+        return s_tag;
+    }
+
+    struct CubinCand { int res_id; const char* arch_label; };
+    static void get_cubin_order(int sm120_id, int sm89_id, CubinCand out[2]) {
+        bool prefer_sm89 = false;
+        detect_preferred_arch_tag(prefer_sm89);
+        if (prefer_sm89) {
+            out[0] = { sm89_id,  "SM 8.9 (Ada)" };
+            out[1] = { sm120_id, "SM 12.0 (Blackwell)" };
+        } else {
+            out[0] = { sm120_id, "SM 12.0 (Blackwell)" };
+            out[1] = { sm89_id,  "SM 8.9 (Ada)" };
+        }
+    }
+
     bool init_runtime(ID3D12Device* device, int rw, int rh, int out_w, int out_h) {
         dev = device;
+        const char* active_arch = "SM 12.0";
         if (engine_is_preset_m(mode)) {
             if (!bpm::NvapiCubinApi::get().available()) return false;
             if (pipe_m) return pipe_m->ensure_resolution(rw, rh, out_w, out_h);
             if (init_attempted) return false;
             init_attempted = true;
             if (!ensure_model_m_loaded()) return false;
-            const uint8_t* cdata = nullptr;
-            uint32_t csize = 0;
-            int res_id = (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST : IDR_CUBIN_M_EXACT;
-            if (!load_rcdata(res_id, cdata, csize)) return false;
-            auto p = std::make_unique<bpm::NvapiCubinPipeline>();
-            if (!p->init(dev, g_model_m, rw, rh, out_w, out_h, cdata, csize)) {
-                log_msg("WARNING: D3D12 Preset M pipeline init(%dx%d -> %dx%d) failed!", rw, rh, out_w, out_h);
+            CubinCand cands[2];
+            get_cubin_order(
+                (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST      : IDR_CUBIN_M_EXACT,
+                (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST_SM89 : IDR_CUBIN_M_EXACT_SM89,
+                cands);
+            for (int ci = 0; ci < 2; ++ci) {
+                const uint8_t* cdata = nullptr;
+                uint32_t csize = 0;
+                if (!load_rcdata(cands[ci].res_id, cdata, csize)) continue;
+                auto p = std::make_unique<bpm::NvapiCubinPipeline>();
+                if (p->init(dev, g_model_m, rw, rh, out_w, out_h, cdata, csize)) {
+                    pipe_m = std::move(p);
+                    active_arch = cands[ci].arch_label;
+                    break;
+                }
+            }
+            if (!pipe_m) {
+                log_msg("WARNING: D3D12 Preset M pipeline init(%dx%d -> %dx%d) failed on SM 12.0 & SM 8.9 — falling back to Stock DLSS.",
+                        rw, rh, out_w, out_h);
                 return false;
             }
-            pipe_m = std::move(p);
         } else {
             if (!bpk::NvapiCubinApi::get().available()) return false;
             if (pipe_k) return pipe_k->ensure_resolution(rw, rh, out_w, out_h);
             if (init_attempted) return false;
             init_attempted = true;
             if (!ensure_model_k_loaded()) return false;
-            const uint8_t* cdata = nullptr;
-            uint32_t csize = 0;
-            if (!load_rcdata(IDR_CUBIN_K_FP8, cdata, csize)) return false;
-            auto p = std::make_unique<bpk::NvapiKPipeline>();
+            CubinCand cands[2];
+            get_cubin_order(IDR_CUBIN_K_FP8, IDR_CUBIN_K_FP8_SM89, cands);
             // QAT weights already have SmoothQuant + GPTQ baked in -> apply_fp8_heuristics = !g_model_k_is_qat
             const bool fast_k = (mode == EngineMode::PresetK_Fast);
-            if (!p->init(dev, g_model_k, rw, rh, out_w, out_h, cdata, csize,
-                         /*use_fp8=*/true, /*use_fast_l_tex=*/false, /*apply_fp8_heuristics=*/!g_model_k_is_qat,
-                         /*use_l_quad_tex=*/false, /*fast_mode=*/fast_k)) {
-                log_msg("WARNING: D3D12 Preset K FP8 pipeline init(%dx%d -> %dx%d) failed!", rw, rh, out_w, out_h);
+            for (int ci = 0; ci < 2; ++ci) {
+                const uint8_t* cdata = nullptr;
+                uint32_t csize = 0;
+                if (!load_rcdata(cands[ci].res_id, cdata, csize)) continue;
+                auto p = std::make_unique<bpk::NvapiKPipeline>();
+                if (p->init(dev, g_model_k, rw, rh, out_w, out_h, cdata, csize,
+                            /*use_fp8=*/true, /*use_fast_l_tex=*/false, /*apply_fp8_heuristics=*/!g_model_k_is_qat,
+                            /*use_l_quad_tex=*/false, /*fast_mode=*/fast_k)) {
+                    pipe_k = std::move(p);
+                    active_arch = cands[ci].arch_label;
+                    break;
+                }
+            }
+            if (!pipe_k) {
+                log_msg("WARNING: D3D12 Preset K FP8 pipeline init(%dx%d -> %dx%d) failed on SM 12.0 & SM 8.9 — falling back to Stock DLSS.",
+                        rw, rh, out_w, out_h);
                 return false;
             }
-            pipe_k = std::move(p);
         }
         frame_idx = 0;
-        log_msg("Initialized D3D12 Blackwell [%s]: %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
-                engine_mode_name(mode), rw, rh, out_w, out_h,
+        log_msg("Initialized D3D12 Odd DLSS [%s | %s]: %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
+                engine_mode_name(mode), active_arch, rw, rh, out_w, out_h,
                 int(is_hdr), int(mv_low_res), int(mv_jittered), int(depth_inverted), int(auto_exposure));
         return true;
     }
@@ -1274,44 +1373,65 @@ struct DlssD3D11Instance {
 
     bool init_runtime(ID3D11Device* device, int rw, int rh, int out_w, int out_h) {
         dev = device;
+        const char* active_arch = "SM 12.0";
         if (engine_is_preset_m(mode)) {
             if (!bpm::NvapiD3D11CubinApi::get().available()) return false;
             if (pipe_m) return pipe_m->ensure_resolution(rw, rh, out_w, out_h);
             if (init_attempted) return false;
             init_attempted = true;
             if (!ensure_model_m_loaded()) return false;
-            const uint8_t* cdata = nullptr;
-            uint32_t csize = 0;
-            int res_id = (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST : IDR_CUBIN_M_EXACT;
-            if (!load_rcdata(res_id, cdata, csize)) return false;
-            auto p = std::make_unique<bpm::NvapiD3D11CubinPipeline>();
-            if (!p->init(dev, g_model_m, rw, rh, out_w, out_h, cdata, csize)) {
-                log_msg("WARNING: D3D11 Preset M pipeline init(%dx%d -> %dx%d) failed!", rw, rh, out_w, out_h);
+            DlssD3D12Instance::CubinCand cands[2];
+            DlssD3D12Instance::get_cubin_order(
+                (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST      : IDR_CUBIN_M_EXACT,
+                (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST_SM89 : IDR_CUBIN_M_EXACT_SM89,
+                cands);
+            for (int ci = 0; ci < 2; ++ci) {
+                const uint8_t* cdata = nullptr;
+                uint32_t csize = 0;
+                if (!load_rcdata(cands[ci].res_id, cdata, csize)) continue;
+                auto p = std::make_unique<bpm::NvapiD3D11CubinPipeline>();
+                if (p->init(dev, g_model_m, rw, rh, out_w, out_h, cdata, csize)) {
+                    pipe_m = std::move(p);
+                    active_arch = cands[ci].arch_label;
+                    break;
+                }
+            }
+            if (!pipe_m) {
+                log_msg("WARNING: D3D11 Preset M pipeline init(%dx%d -> %dx%d) failed on SM 12.0 & SM 8.9 — falling back to Stock DLSS.",
+                        rw, rh, out_w, out_h);
                 return false;
             }
-            pipe_m = std::move(p);
         } else {
             if (!bpk::NvapiD3D11CubinApi::get().available()) return false;
             if (pipe_k) return pipe_k->ensure_resolution(rw, rh, out_w, out_h);
             if (init_attempted) return false;
             init_attempted = true;
             if (!ensure_model_k_loaded()) return false;
-            const uint8_t* cdata = nullptr;
-            uint32_t csize = 0;
-            if (!load_rcdata(IDR_CUBIN_K_FP8, cdata, csize)) return false;
-            auto p = std::make_unique<bpk::NvapiD3D11KPipeline>();
+            DlssD3D12Instance::CubinCand cands[2];
+            DlssD3D12Instance::get_cubin_order(IDR_CUBIN_K_FP8, IDR_CUBIN_K_FP8_SM89, cands);
             const bool fast_k = (mode == EngineMode::PresetK_Fast);
-            if (!p->init(dev, g_model_k, rw, rh, out_w, out_h, cdata, csize,
-                         /*use_fp8=*/true, /*use_fast_l_tex=*/false, /*apply_fp8_heuristics=*/!g_model_k_is_qat,
-                         /*fast_mode=*/fast_k)) {
-                log_msg("WARNING: D3D11 Preset K FP8 pipeline init(%dx%d -> %dx%d) failed!", rw, rh, out_w, out_h);
+            for (int ci = 0; ci < 2; ++ci) {
+                const uint8_t* cdata = nullptr;
+                uint32_t csize = 0;
+                if (!load_rcdata(cands[ci].res_id, cdata, csize)) continue;
+                auto p = std::make_unique<bpk::NvapiD3D11KPipeline>();
+                if (p->init(dev, g_model_k, rw, rh, out_w, out_h, cdata, csize,
+                            /*use_fp8=*/true, /*use_fast_l_tex=*/false, /*apply_fp8_heuristics=*/!g_model_k_is_qat,
+                            /*fast_mode=*/fast_k)) {
+                    pipe_k = std::move(p);
+                    active_arch = cands[ci].arch_label;
+                    break;
+                }
+            }
+            if (!pipe_k) {
+                log_msg("WARNING: D3D11 Preset K FP8 pipeline init(%dx%d -> %dx%d) failed on SM 12.0 & SM 8.9 — falling back to Stock DLSS.",
+                        rw, rh, out_w, out_h);
                 return false;
             }
-            pipe_k = std::move(p);
         }
         frame_idx = 0;
-        log_msg("Initialized D3D11 Blackwell [%s]: %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
-                engine_mode_name(mode), rw, rh, out_w, out_h,
+        log_msg("Initialized D3D11 Odd DLSS [%s | %s]: %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
+                engine_mode_name(mode), active_arch, rw, rh, out_w, out_h,
                 int(is_hdr), int(mv_low_res), int(mv_jittered), int(depth_inverted), int(auto_exposure));
         return true;
     }
