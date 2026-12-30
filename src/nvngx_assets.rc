@@ -1,12 +1,20 @@
 #include "nvngx_assets.h"
 
-// Weight-free build: embeds ONLY our compiled CUDA CUBINs for:
-//   - NVIDIA RTX 50-series (Blackwell / SM 12.0)
-//   - NVIDIA RTX 40-series (Ada Lovelace / SM 8.9)
-// Users' weights (preset_m.bpm & preset_k.bpk) are auto-extracted locally once into %LOCALAPPDATA%\OddDLSS\.
-IDR_CUBIN_M_EXACT       RCDATA "..\\build\\preset_m_sm120.cubin"
-IDR_CUBIN_M_FAST        RCDATA "..\\build\\preset_m_sm120_fast.cubin"
-IDR_CUBIN_K_FP8         RCDATA "..\\build\\preset_k_fp8_sm120.cubin"
-IDR_CUBIN_M_EXACT_SM89  RCDATA "..\\build\\preset_m_sm89.cubin"
-IDR_CUBIN_M_FAST_SM89   RCDATA "..\\build\\preset_m_sm89_fast.cubin"
-IDR_CUBIN_K_FP8_SM89    RCDATA "..\\build\\preset_k_fp8_sm89.cubin"
+// Public weight-free build: embeds ONLY our compiled CUDA CUBINs (SM 12.0 and/or SM 8.9).
+// Users extract preset_m.bpm and preset_k.bpk locally from their own nvngx_dlss.dll.
+#if !defined(ODD_DLSS_HAS_SM120) && !defined(ODD_DLSS_HAS_SM89)
+#define ODD_DLSS_HAS_SM120 1
+#define ODD_DLSS_HAS_SM89  1
+#endif
+
+#if defined(ODD_DLSS_HAS_SM120) && ODD_DLSS_HAS_SM120
+IDR_CUBIN_M_EXACT_SM120  RCDATA "..\\build\\preset_m_sm120.cubin"
+IDR_CUBIN_M_FAST_SM120   RCDATA "..\\build\\preset_m_sm120_fast.cubin"
+IDR_CUBIN_K_FP8_SM120    RCDATA "..\\build\\preset_k_fp8_sm120.cubin"
+#endif
+
+#if defined(ODD_DLSS_HAS_SM89) && ODD_DLSS_HAS_SM89
+IDR_CUBIN_M_EXACT_SM89   RCDATA "..\\build\\preset_m_sm89.cubin"
+IDR_CUBIN_M_FAST_SM89    RCDATA "..\\build\\preset_m_sm89_fast.cubin"
+IDR_CUBIN_K_FP8_SM89     RCDATA "..\\build\\preset_k_fp8_sm89.cubin"
+#endif

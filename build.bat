@@ -3,9 +3,27 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 REM ============================================================================
-REM Odd DLSS - Full Dual-Arch Build from Source (SM 12.0 RTX 50 + SM 8.9 RTX 40)
+REM Odd DLSS - Full Build from Source (Ada SM 8.9 + Blackwell SM 12.0 + MSVC C++20)
 REM Produces: out\nvngx.dll (single-file, weight-free drop-in NGX proxy)
+REM
+REM Usage:
+REM   build.bat [all|sm89|sm120] [DLSS_SDK_PATH]
+REM   build.bat [DLSS_SDK_PATH]
 REM ============================================================================
+
+set "TARGET_ARCH=auto"
+:parse_args
+if "%~1"=="" goto :args_done
+if /i "%~1"=="all"   ( set "TARGET_ARCH=all"   & shift & goto :parse_args )
+if /i "%~1"=="sm89"  ( set "TARGET_ARCH=sm89"  & shift & goto :parse_args )
+if /i "%~1"=="sm120" ( set "TARGET_ARCH=sm120" & shift & goto :parse_args )
+if /i "%~1"=="--arch=all"   ( set "TARGET_ARCH=all"   & shift & goto :parse_args )
+if /i "%~1"=="--arch=sm89"  ( set "TARGET_ARCH=sm89"  & shift & goto :parse_args )
+if /i "%~1"=="--arch=sm120" ( set "TARGET_ARCH=sm120" & shift & goto :parse_args )
+set "DLSS_SDK=%~1"
+shift
+goto :parse_args
+:args_done
 
 REM 1. Locate Visual Studio x64 toolchain (if not already in a VS Dev Prompt)
 where cl >nul 2>&1
@@ -31,15 +49,34 @@ if errorlevel 1 (
 )
 :have_cl
 
-REM 2. Check CUDA Toolkit (SM 12.0 + SM 8.9 requires CUDA 12.8+ / 13.x)
+REM 2. Check CUDA Toolkit (SM 8.9 requires CUDA 11.8+, SM 12.0 requires CUDA 12.8+ / 13.x)
 where nvcc >nul 2>&1
 if errorlevel 1 (
-    echo [ERROR] nvcc not found on PATH. Install NVIDIA CUDA Toolkit 12.8+ for sm_120 and sm_89.
+    echo [ERROR] nvcc not found on PATH. Install NVIDIA CUDA Toolkit ^(11.8+ for RTX 40 / sm_89, 12.8+ for universal sm_89 + sm_120^).
     exit /b 1
 )
 
+set "BUILD_SM89=0"
+set "BUILD_SM120=0"
+if /i "%TARGET_ARCH%"=="sm89" (
+    set "BUILD_SM89=1"
+) else if /i "%TARGET_ARCH%"=="sm120" (
+    set "BUILD_SM120=1"
+) else if /i "%TARGET_ARCH%"=="all" (
+    set "BUILD_SM89=1"
+    set "BUILD_SM120=1"
+) else (
+    REM auto: build sm_89 always, and sm_120 if nvcc supports it
+    set "BUILD_SM89=1"
+    nvcc --list-gpu-arch 2>nul | findstr /b /e /c:"compute_120" >nul
+    if not errorlevel 1 (
+        set "BUILD_SM120=1"
+    ) else (
+        echo [INFO] Installed CUDA Toolkit does not support sm_120; building RTX 40 ^(sm_89^) only.
+    )
+)
+
 REM 3. Locate NVIDIA DLSS SDK headers (not bundled in this MIT repo)
-if not "%~1"=="" set "DLSS_SDK=%~1"
 if not defined DLSS_SDK if exist "%~dp0third_party\DLSS\include\nvsdk_ngx_defs.h" set "DLSS_SDK=%~dp0third_party\DLSS"
 if not defined DLSS_SDK (
     echo [ERROR] NVIDIA DLSS SDK headers not found.
@@ -57,61 +94,25 @@ if not exist "%DLSS_SDK%\include\nvsdk_ngx_defs.h" (
 if not exist build mkdir build
 if not exist out mkdir out
 
-echo === [1/9] Compile Preset K FP8 Mode 16 CUBIN (SM 12.0 - RTX 50) ===
-nvcc -ptx -O3 -std=c++20 -arch=sm_120 --use_fast_math -DBPK_F16_ACC=1 -DBPK_FP8=1 -DBPK_L_CATMULL8=0 -diag-suppress 68,177 -I src src\cubin_k_kernels.cu -o build\preset_k_fp8_sm120.ptx
-if errorlevel 1 exit /b 1
-powershell -NoProfile -Command "(Get-Content 'build\preset_k_fp8_sm120.ptx' -Raw) -replace '\.target sm_120\b', '.target sm_120, texmode_independent' | Set-Content 'build\preset_k_fp8_sm120.ptx' -NoNewline"
-if errorlevel 1 exit /b 1
-ptxas -O3 -arch=sm_120 build\preset_k_fp8_sm120.ptx -o build\preset_k_fp8_sm120.cubin
-if errorlevel 1 exit /b 1
+echo === Target Architectures: SM89=%BUILD_SM89% SM120=%BUILD_SM120% ===
 
-echo === [2/9] Compile Preset M v1.6.1 Exact CUBIN (SM 12.0 - RTX 50) ===
-nvcc -ptx -O3 -std=c++20 -arch=sm_120 --use_fast_math -DBPM_V13A_APPROX=0 -DBPM_OUT_TEX_MODE=0 -diag-suppress 68,177 -I src\preset_m src\preset_m\cubin_kernels.cu -o build\preset_m_sm120.ptx
-if errorlevel 1 exit /b 1
-powershell -NoProfile -Command "(Get-Content 'build\preset_m_sm120.ptx' -Raw) -replace '\.target sm_120\b', '.target sm_120, texmode_independent' | Set-Content 'build\preset_m_sm120.ptx' -NoNewline"
-if errorlevel 1 exit /b 1
-ptxas -O3 -arch=sm_120 build\preset_m_sm120.ptx -o build\preset_m_sm120.cubin
-if errorlevel 1 exit /b 1
+if "%BUILD_SM120%"=="1" (
+    call :build_cubins sm_120 sm120
+    if errorlevel 1 exit /b 1
+)
 
-echo === [3/9] Compile Preset M v1.6.1 Fast CUBIN (SM 12.0 - RTX 50) ===
-nvcc -ptx -O3 -std=c++20 -arch=sm_120 --use_fast_math -DBPM_POST_CUSTOM -DBPM_POST_SPLAT=2 -DBPM_POST_1TAP=true -DBPM_POST_LOG_BLEND=false -DBPM_POST_SKIP_H2=false -DBPM_SKIP_DISP4B=1 -DBPM_OUT_TEX_MODE=1 -diag-suppress 68,177 -I src\preset_m src\preset_m\cubin_kernels.cu -o build\preset_m_sm120_fast.ptx
-if errorlevel 1 exit /b 1
-powershell -NoProfile -Command "(Get-Content 'build\preset_m_sm120_fast.ptx' -Raw) -replace '\.target sm_120\b', '.target sm_120, texmode_independent' | Set-Content 'build\preset_m_sm120_fast.ptx' -NoNewline"
-if errorlevel 1 exit /b 1
-ptxas -O3 -arch=sm_120 build\preset_m_sm120_fast.ptx -o build\preset_m_sm120_fast.cubin
-if errorlevel 1 exit /b 1
+if "%BUILD_SM89%"=="1" (
+    call :build_cubins sm_89 sm89
+    if errorlevel 1 exit /b 1
+)
 
-echo === [4/9] Compile Preset K FP8 Mode 16 CUBIN (SM 8.9 - RTX 40) ===
-nvcc -ptx -O3 -std=c++20 -arch=sm_89 --use_fast_math -DBPK_F16_ACC=1 -DBPK_FP8=1 -DBPK_L_CATMULL8=0 -diag-suppress 68,177 -I src src\cubin_k_kernels.cu -o build\preset_k_fp8_sm89.ptx
-if errorlevel 1 exit /b 1
-powershell -NoProfile -Command "(Get-Content 'build\preset_k_fp8_sm89.ptx' -Raw) -replace '\.target sm_89\b', '.target sm_89, texmode_independent' | Set-Content 'build\preset_k_fp8_sm89.ptx' -NoNewline"
-if errorlevel 1 exit /b 1
-ptxas -O3 -arch=sm_89 build\preset_k_fp8_sm89.ptx -o build\preset_k_fp8_sm89.cubin
-if errorlevel 1 exit /b 1
-
-echo === [5/9] Compile Preset M v1.6.1 Exact CUBIN (SM 8.9 - RTX 40) ===
-nvcc -ptx -O3 -std=c++20 -arch=sm_89 --use_fast_math -DBPM_V13A_APPROX=0 -DBPM_OUT_TEX_MODE=0 -diag-suppress 68,177 -I src\preset_m src\preset_m\cubin_kernels.cu -o build\preset_m_sm89.ptx
-if errorlevel 1 exit /b 1
-powershell -NoProfile -Command "(Get-Content 'build\preset_m_sm89.ptx' -Raw) -replace '\.target sm_89\b', '.target sm_89, texmode_independent' | Set-Content 'build\preset_m_sm89.ptx' -NoNewline"
-if errorlevel 1 exit /b 1
-ptxas -O3 -arch=sm_89 build\preset_m_sm89.ptx -o build\preset_m_sm89.cubin
-if errorlevel 1 exit /b 1
-
-echo === [6/9] Compile Preset M v1.6.1 Fast CUBIN (SM 8.9 - RTX 40) ===
-nvcc -ptx -O3 -std=c++20 -arch=sm_89 --use_fast_math -DBPM_POST_CUSTOM -DBPM_POST_SPLAT=2 -DBPM_POST_1TAP=true -DBPM_POST_LOG_BLEND=false -DBPM_POST_SKIP_H2=false -DBPM_SKIP_DISP4B=1 -DBPM_OUT_TEX_MODE=1 -diag-suppress 68,177 -I src\preset_m src\preset_m\cubin_kernels.cu -o build\preset_m_sm89_fast.ptx
-if errorlevel 1 exit /b 1
-powershell -NoProfile -Command "(Get-Content 'build\preset_m_sm89_fast.ptx' -Raw) -replace '\.target sm_89\b', '.target sm_89, texmode_independent' | Set-Content 'build\preset_m_sm89_fast.ptx' -NoNewline"
-if errorlevel 1 exit /b 1
-ptxas -O3 -arch=sm_89 build\preset_m_sm89_fast.ptx -o build\preset_m_sm89_fast.cubin
-if errorlevel 1 exit /b 1
-
-echo === [7/9] Assemble NGX forwarding thunks ^& embed SM 12.0 + SM 8.9 CUBINs ===
+echo === Assemble NGX forwarding thunks ^& embed CUBIN resources ===
 ml64 /nologo /c /Fo build\nvngx_forward.obj src\nvngx_forward.asm
 if errorlevel 1 exit /b 1
-rc /nologo /I src /fo build\nvngx_assets.res src\nvngx_assets.rc
+rc /nologo /I src /DODD_DLSS_HAS_SM120=%BUILD_SM120% /DODD_DLSS_HAS_SM89=%BUILD_SM89% /fo build\nvngx_assets.res src\nvngx_assets.rc
 if errorlevel 1 exit /b 1
 
-echo === [8/9] Compile C++20 NGX proxy ^& built-in weight extractors ===
+echo === Compile C++20 NGX proxy ^& built-in weight extractors ===
 cl /nologo /O2 /EHsc /MT /std:c++20 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /I src /I "%DLSS_SDK%\include" /c src\blackwell_combined_nvngx.cpp /Fo:build\blackwell_combined_nvngx.obj
 if errorlevel 1 exit /b 1
 cl /nologo /O2 /EHsc /MT /std:c++20 /DNDEBUG /DBPK_EXTRACT_LIB /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /I src /c src\bpk_extract.cpp /Fo:build\bpk_extract_lib.obj
@@ -119,9 +120,39 @@ if errorlevel 1 exit /b 1
 cl /nologo /O2 /EHsc /MT /std:c++20 /DNDEBUG /DBPM_EXTRACT_LIB /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /I src\preset_m /c src\preset_m\bpm_extract.cpp /Fo:build\bpm_extract_lib.obj
 if errorlevel 1 exit /b 1
 
-echo === [9/9] Link out\nvngx.dll ===
-link /nologo /DLL /DEBUG:NONE /PDBALTPATH:none /DEF:src\nvngx.def /OUT:out\nvngx.dll /IMPLIB:build\nvngx.lib build\blackwell_combined_nvngx.obj build\bpk_extract_lib.obj build\bpm_extract_lib.obj build\nvngx_forward.obj build\nvngx_assets.res d3d12.lib d3d11.lib dxgi.lib dxguid.lib advapi32.lib user32.lib
+echo === Link out\nvngx.dll ===
+link /nologo /DLL /DEBUG:NONE /PDBALTPATH:none /DEF:src\nvngx.def /OUT:out\nvngx.dll /IMPLIB:build\nvngx.lib build\blackwell_combined_nvngx.obj build\bpk_extract_lib.obj build\bpm_extract_lib.obj build\nvngx_forward.obj build\nvngx_assets.res d3d12.lib d3d11.lib dxguid.lib advapi32.lib user32.lib
 if errorlevel 1 exit /b 1
 
 echo.
-echo === BUILD OK: out\nvngx.dll ===
+echo === BUILD OK: out\nvngx.dll ^(SM89=%BUILD_SM89% SM120=%BUILD_SM120%^) ===
+exit /b 0
+
+:build_cubins
+set "CUDA_ARCH=%~1"
+set "TAG=%~2"
+
+echo === Compile Preset K FP8 Mode 16 %CUDA_ARCH% CUBIN ===
+nvcc -ptx -O3 -std=c++20 -arch=%CUDA_ARCH% --use_fast_math -DBPK_F16_ACC=1 -DBPK_FP8=1 -DBPK_L_CATMULL8=0 -diag-suppress 68,177 -I src src\cubin_k_kernels.cu -o build\preset_k_fp8_%TAG%.ptx
+if errorlevel 1 exit /b 1
+powershell -NoProfile -Command "(Get-Content 'build\preset_k_fp8_%TAG%.ptx' -Raw) -replace '\.target %CUDA_ARCH%\b', '.target %CUDA_ARCH%, texmode_independent' | Set-Content 'build\preset_k_fp8_%TAG%.ptx' -NoNewline"
+if errorlevel 1 exit /b 1
+ptxas -O3 -arch=%CUDA_ARCH% build\preset_k_fp8_%TAG%.ptx -o build\preset_k_fp8_%TAG%.cubin
+if errorlevel 1 exit /b 1
+
+echo === Compile Preset M v1.6.1 Exact %CUDA_ARCH% CUBIN ===
+nvcc -ptx -O3 -std=c++20 -arch=%CUDA_ARCH% --use_fast_math -DBPM_V13A_APPROX=0 -DBPM_OUT_TEX_MODE=0 -diag-suppress 68,177 -I src\preset_m src\preset_m\cubin_kernels.cu -o build\preset_m_%TAG%.ptx
+if errorlevel 1 exit /b 1
+powershell -NoProfile -Command "(Get-Content 'build\preset_m_%TAG%.ptx' -Raw) -replace '\.target %CUDA_ARCH%\b', '.target %CUDA_ARCH%, texmode_independent' | Set-Content 'build\preset_m_%TAG%.ptx' -NoNewline"
+if errorlevel 1 exit /b 1
+ptxas -O3 -arch=%CUDA_ARCH% build\preset_m_%TAG%.ptx -o build\preset_m_%TAG%.cubin
+if errorlevel 1 exit /b 1
+
+echo === Compile Preset M v1.6.1 Fast %CUDA_ARCH% CUBIN ===
+nvcc -ptx -O3 -std=c++20 -arch=%CUDA_ARCH% --use_fast_math -DBPM_POST_CUSTOM -DBPM_POST_SPLAT=2 -DBPM_POST_1TAP=true -DBPM_POST_LOG_BLEND=false -DBPM_POST_SKIP_H2=false -DBPM_SKIP_DISP4B=1 -DBPM_OUT_TEX_MODE=1 -diag-suppress 68,177 -I src\preset_m src\preset_m\cubin_kernels.cu -o build\preset_m_%TAG%_fast.ptx
+if errorlevel 1 exit /b 1
+powershell -NoProfile -Command "(Get-Content 'build\preset_m_%TAG%_fast.ptx' -Raw) -replace '\.target %CUDA_ARCH%\b', '.target %CUDA_ARCH%, texmode_independent' | Set-Content 'build\preset_m_%TAG%_fast.ptx' -NoNewline"
+if errorlevel 1 exit /b 1
+ptxas -O3 -arch=%CUDA_ARCH% build\preset_m_%TAG%_fast.ptx -o build\preset_m_%TAG%_fast.cubin
+if errorlevel 1 exit /b 1
+exit /b 0

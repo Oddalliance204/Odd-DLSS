@@ -6,7 +6,6 @@
 //   - Presets Default / B-M (0, 2..13): 100% unmodified passthrough to Stock NVIDIA DLSS
 //   - Native D3D12 & D3D11 NVAPI CUBIN execution (zero CUDA runtime dependency)
 //   - Single-file weight-free proxy: auto-extracts & caches weights once in %LOCALAPPDATA%\OddDLSS\
-//   - Live in-game A/B toggle (F9): Preset N/O <-> Stock Preset M, Preset A <-> Stock Preset K
 // =============================================================================
 
 #ifndef NOMINMAX
@@ -182,7 +181,38 @@ enum class TriggerMode : int {
     Always = 1, // Intercept all DLSS SuperSampling presets
 };
 
-static const char* engine_mode_name(EngineMode m) {
+enum class GpuArch : int {
+    Unknown = 0,
+    SM89    = 89,  // NVIDIA Ada Lovelace (RTX 40-series)
+    SM120   = 120, // NVIDIA Blackwell (RTX 50-series)
+};
+
+static const char* gpu_arch_tag(GpuArch arch) {
+    switch (arch) {
+        case GpuArch::SM89:  return "SM89";
+        case GpuArch::SM120: return "SM120";
+        default:             return "SM?";
+    }
+}
+
+static const char* gpu_arch_name(GpuArch arch) {
+    switch (arch) {
+        case GpuArch::SM89:  return "Ada SM 8.9";
+        case GpuArch::SM120: return "Blackwell SM 12.0";
+        default:             return "Unknown";
+    }
+}
+
+static const char* engine_mode_name(EngineMode m, GpuArch arch = GpuArch::Unknown) {
+    if (arch == GpuArch::SM89) {
+        switch (m) {
+            case EngineMode::PresetM_Exact: return "Preset M v1.6.1 Exact (SM89 Pure-FP8)";
+            case EngineMode::PresetM_Fast:  return "Preset M v1.6.1 Fast (SM89 Pure-FP8)";
+            case EngineMode::PresetK_FP8:   return "Preset K FP8+QAT (SM89)";
+            case EngineMode::PresetK_Fast:  return "Preset K FP8+QAT Turbo (SM89)";
+            default:                        return "off";
+        }
+    }
     switch (m) {
         case EngineMode::PresetM_Exact: return "Preset M v1.6.1 Exact (SM120 Pure-FP8)";
         case EngineMode::PresetM_Fast:  return "Preset M v1.6.1 Fast (SM120 Pure-FP8)";
@@ -209,7 +239,6 @@ static EngineMode parse_engine_mode(const wchar_t* s, EngineMode def_val) {
 struct RuntimeConfig {
     bool loaded = false;
     bool enabled = true;
-    int toggle_vk = VK_F9;
     TriggerMode trigger_mode = TriggerMode::Preset;
     EngineMode preset_a_mode = EngineMode::PresetK_Fast;  // Preset A (1)  = Turbo Preset K FP8+QAT (Mode 16)
     EngineMode preset_n_mode = EngineMode::PresetM_Exact; // Preset N (14) = Optimized Preset M v1.5 Exact
@@ -243,12 +272,59 @@ static void record_init_context(unsigned long long app_id, const wchar_t* app_da
     }
 }
 
+std::atomic<const char*> g_last_breadcrumb{"init"};
+
+static void format_addr_module(void* addr, char* out, size_t out_sz) {
+    HMODULE hmod = nullptr;
+    wchar_t mod_path[MAX_PATH]{};
+    uintptr_t rva = 0;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(addr), &hmod) && hmod) {
+        GetModuleFileNameW(hmod, mod_path, MAX_PATH);
+        rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hmod);
+        const wchar_t* base = wcsrchr(mod_path, L'\\');
+        base = base ? (base + 1) : mod_path;
+        char mod_u8[MAX_PATH]{};
+        WideCharToMultiByte(CP_UTF8, 0, base, -1, mod_u8, MAX_PATH, nullptr, nullptr);
+        snprintf(out, out_sz, "%s+0x%llX (%p)", mod_u8, (unsigned long long)rva, addr);
+    } else {
+        snprintf(out, out_sz, "%p", addr);
+    }
+}
+
+static LONG WINAPI crash_diag_veh(EXCEPTION_POINTERS* ep) {
+    if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    uintptr_t bad_va = (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2)
+        ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
+    if (g_log_fp) {
+        char top_sym[320]{};
+        format_addr_module(ep->ExceptionRecord->ExceptionAddress, top_sym, sizeof(top_sym));
+        fprintf(g_log_fp, "[CRASH_VEH] tid=%lu code=0x%08lX rip=%s target=0x%llX step=%s\n",
+                (unsigned long)GetCurrentThreadId(), (unsigned long)code, top_sym,
+                (unsigned long long)bad_va, g_last_breadcrumb.load());
+        void* frames[20]{};
+        USHORT n = CaptureStackBackTrace(0, 20, frames, nullptr);
+        for (USHORT i = 0; i < n; ++i) {
+            char fsym[320]{};
+            format_addr_module(frames[i], fsym, sizeof(fsym));
+            fprintf(g_log_fp, "  [bt %02u] %s\n", unsigned(i), fsym);
+        }
+        fflush(g_log_fp);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 void log_msg(const char* fmt, ...) {
     std::lock_guard<std::mutex> lk(g_log_mtx);
     if (!g_log_inited && !g_self_dir.empty()) {
         g_log_inited = true;
         std::wstring lp = g_self_dir + L"\\blackwell_nvngx.log";
         g_log_fp = _wfopen(lp.c_str(), L"w");
+        AddVectoredExceptionHandler(0, crash_diag_veh);
     }
     char buf[1024];
     va_list ap;
@@ -305,7 +381,6 @@ void load_config_once() {
     DWORD attr = GetFileAttributesW(ini_path.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
         int en = GetPrivateProfileIntW(L"BlackwellNGX", L"Enabled", 1, ini_path.c_str());
-        int vk = GetPrivateProfileIntW(L"BlackwellNGX", L"ToggleKey", VK_F9, ini_path.c_str());
         wchar_t tbuf[64] = {}, abuf[64] = {}, nbuf[64] = {}, obuf[64] = {}, wmbuf[MAX_PATH] = {}, wkbuf[MAX_PATH] = {};
         GetPrivateProfileStringW(L"BlackwellNGX", L"TriggerMode", L"preset", tbuf, 64, ini_path.c_str());
         GetPrivateProfileStringW(L"BlackwellNGX", L"PresetA", L"k_fast", abuf, 64, ini_path.c_str());
@@ -314,7 +389,6 @@ void load_config_once() {
         GetPrivateProfileStringW(L"BlackwellNGX", L"WeightsPathM", L"", wmbuf, MAX_PATH, ini_path.c_str());
         GetPrivateProfileStringW(L"BlackwellNGX", L"WeightsPathK", L"", wkbuf, MAX_PATH, ini_path.c_str());
         g_cfg.enabled = (en != 0);
-        g_cfg.toggle_vk = vk;
         g_cfg.trigger_mode = (_wcsicmp(tbuf, L"always") == 0) ? TriggerMode::Always : TriggerMode::Preset;
         g_cfg.preset_a_mode = parse_engine_mode(abuf, EngineMode::PresetK_Fast);
         g_cfg.preset_n_mode = parse_engine_mode(nbuf, EngineMode::PresetM_Exact);
@@ -322,11 +396,11 @@ void load_config_once() {
         if (wmbuf[0]) g_cfg.weights_path_m = wide_to_utf8(wmbuf);
         if (wkbuf[0]) g_cfg.weights_path_k = wide_to_utf8(wkbuf);
         g_use_blackwell.store(g_cfg.enabled);
-        log_msg("Loaded INI: Enabled=%d TriggerMode=%s PresetA='%s' PresetN='%s' PresetO='%s' ToggleKey=0x%X",
+        log_msg("Loaded INI: Enabled=%d TriggerMode=%s PresetA='%s' PresetN='%s' PresetO='%s'",
                 en, g_cfg.trigger_mode == TriggerMode::Always ? "always" : "preset",
-                engine_mode_name(g_cfg.preset_a_mode), engine_mode_name(g_cfg.preset_n_mode), engine_mode_name(g_cfg.preset_o_mode), vk);
+                engine_mode_name(g_cfg.preset_a_mode), engine_mode_name(g_cfg.preset_n_mode), engine_mode_name(g_cfg.preset_o_mode));
     } else {
-        log_msg("Defaults active (no INI required): Preset A(1)='%s', Preset N(14)='%s', Preset O(15)='%s', B-M=Stock DLSS, F9=Toggle",
+        log_msg("Defaults active (no INI required): Preset A(1)='%s', Preset N(14)='%s', Preset O(15)='%s', B-M=Stock DLSS",
                 engine_mode_name(g_cfg.preset_a_mode), engine_mode_name(g_cfg.preset_n_mode), engine_mode_name(g_cfg.preset_o_mode));
     }
 }
@@ -1126,7 +1200,7 @@ static PresetDecision evaluate_preset_decision(const NVSDK_NGX_Parameter* p) {
 // Temporarily map Preset A (1) -> Stock K (11), Preset N (14) -> Stock M (13), Preset O (15) -> Stock K (11)
 // while calling real NGXCore / DirectDlssSnippet CreateFeature so:
 //   (1) Stock nvngx_dlss.dll never fails on Preset 1/14/15
-//   (2) Pressing F9 compares Preset N <-> Real M and Preset O/A <-> Real K!
+//   (2) Switching presets live in OptiScaler compares Preset N/O <-> Real M and Preset A <-> Real K!
 struct ScopedPresetSanitizer {
     NVSDK_NGX_Parameter* params = nullptr;
     struct SavedEntry { const char* key; unsigned int val; };
@@ -1174,6 +1248,96 @@ static void log_preset_hints(const char* api_tag, const NVSDK_NGX_Parameter* p, 
             pd.should_intercept ? engine_mode_name(pd.mode) : "STOCK");
 }
 
+static GpuArch detect_gpu_arch_nvapi(std::string& out_name) {
+    out_name.clear();
+    HMODULE nv = GetModuleHandleW(L"nvapi64.dll");
+    if (!nv) nv = LoadLibraryW(L"nvapi64.dll");
+    if (!nv) return GpuArch::Unknown;
+
+    using PFN_QueryInterface = void* (__cdecl*)(uint32_t);
+    using PFN_Initialize = int32_t (__cdecl*)(void);
+    using PFN_EnumPhys = int32_t (__cdecl*)(void**, uint32_t*);
+    using PFN_GetFullName = int32_t (__cdecl*)(void*, char[64]);
+    using PFN_GetPCI = int32_t (__cdecl*)(void*, uint32_t*, uint32_t*, uint32_t*, uint32_t*);
+    struct NvGpuArchInfo {
+        uint32_t version;
+        uint32_t architecture;
+        uint32_t implementation;
+        uint32_t revision;
+    };
+    using PFN_GetArchInfo = int32_t (__cdecl*)(void*, NvGpuArchInfo*);
+
+    auto qi = reinterpret_cast<PFN_QueryInterface>(GetProcAddress(nv, "nvapi_QueryInterface"));
+    if (!qi) return GpuArch::Unknown;
+
+    auto NvInit      = reinterpret_cast<PFN_Initialize>(qi(0x0150E828u));
+    auto EnumPhys    = reinterpret_cast<PFN_EnumPhys>(qi(0xE5AC921Fu));
+    auto GetFullName = reinterpret_cast<PFN_GetFullName>(qi(0xCEEE8E9Fu));
+    auto GetPCI      = reinterpret_cast<PFN_GetPCI>(qi(0x2DDFB66Eu));
+    auto GetArchInfo = reinterpret_cast<PFN_GetArchInfo>(qi(0xD8265D24u));
+    if (!NvInit || !EnumPhys || NvInit() != 0) return GpuArch::Unknown;
+
+    void* gpus[64]{};
+    uint32_t cnt = 0;
+    if (EnumPhys(gpus, &cnt) != 0 || cnt == 0 || !gpus[0]) return GpuArch::Unknown;
+
+    if (GetFullName) {
+        char nm[64]{};
+        if (GetFullName(gpus[0], nm) == 0 && nm[0]) out_name = nm;
+    }
+
+    if (GetArchInfo) {
+        NvGpuArchInfo info{};
+        info.version = static_cast<uint32_t>(sizeof(info)) | (2u << 16);
+        int32_t st = GetArchInfo(gpus[0], &info);
+        if (st != 0) {
+            info = {};
+            info.version = static_cast<uint32_t>(sizeof(info)) | (1u << 16);
+            st = GetArchInfo(gpus[0], &info);
+        }
+        if (st == 0) {
+            if (info.architecture == 0x00000190u) return GpuArch::SM89;  // NV_GPU_ARCHITECTURE_AD100 (Ada)
+            if (info.architecture >= 0x000001B0u) return GpuArch::SM120; // NV_GPU_ARCHITECTURE_GB200+ (Blackwell)
+        }
+    }
+
+    if (GetPCI) {
+        uint32_t pci_dev = 0, subsys = 0, rev = 0, ext_dev = 0;
+        if (GetPCI(gpus[0], &pci_dev, &subsys, &rev, &ext_dev) == 0) {
+            uint32_t device_id = (pci_dev >> 16) & 0xFFFFu;
+            if (device_id >= 0x2680u && device_id <= 0x28FFu) return GpuArch::SM89;
+            if (device_id >= 0x2B00u && device_id <= 0x2FFFu) return GpuArch::SM120;
+        }
+    }
+    return GpuArch::Unknown;
+}
+
+struct CubinCandidate {
+    GpuArch arch;
+    int res_id;
+};
+
+static int cubin_res_id_for(EngineMode mode, GpuArch arch) {
+    if (engine_is_preset_m(mode)) {
+        if (arch == GpuArch::SM89) {
+            return (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST_SM89 : IDR_CUBIN_M_EXACT_SM89;
+        }
+        return (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST_SM120 : IDR_CUBIN_M_EXACT_SM120;
+    }
+    return (arch == GpuArch::SM89) ? IDR_CUBIN_K_FP8_SM89 : IDR_CUBIN_K_FP8_SM120;
+}
+
+static int get_cubin_candidates(EngineMode mode, GpuArch preferred, CubinCandidate out[2]) {
+    if (preferred == GpuArch::SM89) {
+        out[0] = { GpuArch::SM89,  cubin_res_id_for(mode, GpuArch::SM89) };
+        out[1] = { GpuArch::SM120, cubin_res_id_for(mode, GpuArch::SM120) };
+        return 2;
+    }
+    out[0] = { GpuArch::SM120, cubin_res_id_for(mode, GpuArch::SM120) };
+    out[1] = { GpuArch::SM89,  cubin_res_id_for(mode, GpuArch::SM89) };
+    return 2;
+}
+
 struct DlssD3D12Instance {
     NVSDK_NGX_Handle* handle = nullptr;
     bool owns_synthetic_handle = false;
@@ -1184,6 +1348,7 @@ struct DlssD3D12Instance {
     bool preset_intercept = false;
     unsigned int requested_preset = 0;
     EngineMode mode = EngineMode::PresetM_Exact;
+    GpuArch active_arch = GpuArch::Unknown;
 
     bool is_hdr = true;
     bool mv_low_res = true;
@@ -1197,148 +1362,89 @@ struct DlssD3D12Instance {
     int frame_idx = 0;
     bool last_was_blackwell = false;
 
-    static const char* detect_preferred_arch_tag(bool& prefer_sm89) {
-        static std::once_flag s_once;
-        static bool s_prefer_sm89 = false;
-        static const char* s_tag = "SM 12.0 (Blackwell)";
-        std::call_once(s_once, []() {
-            char env_arch[32]{};
-            DWORD n = GetEnvironmentVariableA("ODD_DLSS_ARCH", env_arch, 32);
-            if (n > 0 && n < 32) {
-                if (_stricmp(env_arch, "sm89") == 0 || _stricmp(env_arch, "ada") == 0) {
-                    s_prefer_sm89 = true;
-                    s_tag = "SM 8.9 (Ada override)";
-                    log_msg("GPU arch override via ODD_DLSS_ARCH=%s -> SM 8.9 (Ada)", env_arch);
-                    return;
-                }
-                if (_stricmp(env_arch, "sm120") == 0 || _stricmp(env_arch, "blackwell") == 0) {
-                    s_prefer_sm89 = false;
-                    s_tag = "SM 12.0 (Blackwell override)";
-                    log_msg("GPU arch override via ODD_DLSS_ARCH=%s -> SM 12.0 (Blackwell)", env_arch);
-                    return;
-                }
-            }
-            HMODULE nv = GetModuleHandleA("nvapi64.dll");
-            if (!nv) nv = LoadLibraryA("nvapi64.dll");
-            if (!nv) return;
-            using PFN_QI = void*(__cdecl*)(uint32_t);
-            auto qi = reinterpret_cast<PFN_QI>(GetProcAddress(nv, "nvapi_QueryInterface"));
-            if (!qi) return;
-            struct NvArchInfo { uint32_t version, architecture_id, implementation_id, revision_id; };
-            auto NvInit   = reinterpret_cast<int(__cdecl*)()>(qi(0x0150E828u));
-            auto EnumPhys = reinterpret_cast<int(__cdecl*)(void**, uint32_t*)>(qi(0xE5AC921Fu));
-            auto GetArch  = reinterpret_cast<int(__cdecl*)(void*, NvArchInfo*)>(qi(0xD8265D24u));
-            if (!NvInit || !EnumPhys || !GetArch || NvInit() != 0) return;
-            void* gpus[64]{};
-            uint32_t cnt = 0;
-            if (EnumPhys(gpus, &cnt) != 0 || cnt == 0) return;
-            uint32_t best_arch = 0;
-            for (uint32_t i = 0; i < cnt && i < 64; ++i) {
-                NvArchInfo info{};
-                info.version = uint32_t(sizeof(NvArchInfo)) | (2u << 16);
-                int r = GetArch(gpus[i], &info);
-                if (r != 0) {
-                    info = {};
-                    info.version = uint32_t(sizeof(NvArchInfo)) | (1u << 16);
-                    r = GetArch(gpus[i], &info);
-                }
-                if (r == 0 && info.architecture_id > best_arch) best_arch = info.architecture_id;
-            }
-            // NV_GPU_ARCHITECTURE_AD100 = 0x190 (RTX 40 / Ada SM 8.9)
-            // NV_GPU_ARCHITECTURE_GB200 = 0x1B0+ (RTX 50 / Blackwell SM 12.0)
-            if (best_arch == 0x00000190u) {
-                s_prefer_sm89 = true;
-                s_tag = "SM 8.9 (Ada / RTX 40)";
-            } else if (best_arch >= 0x000001B0u) {
-                s_prefer_sm89 = false;
-                s_tag = "SM 12.0 (Blackwell / RTX 50)";
-            } else if (best_arch != 0) {
-                s_prefer_sm89 = true; // non-Blackwell GPU: try SM 8.9 first, then SM 12.0, else stock fallback
-                s_tag = "Unknown GPU arch";
-            }
-            log_msg("Detected NVIDIA GPU arch=0x%X -> preferred CUBIN target: %s", best_arch, s_tag);
-        });
-        prefer_sm89 = s_prefer_sm89;
-        return s_tag;
-    }
-
-    struct CubinCand { int res_id; const char* arch_label; };
-    static void get_cubin_order(int sm120_id, int sm89_id, CubinCand out[2]) {
-        bool prefer_sm89 = false;
-        detect_preferred_arch_tag(prefer_sm89);
-        if (prefer_sm89) {
-            out[0] = { sm89_id,  "SM 8.9 (Ada)" };
-            out[1] = { sm120_id, "SM 12.0 (Blackwell)" };
-        } else {
-            out[0] = { sm120_id, "SM 12.0 (Blackwell)" };
-            out[1] = { sm89_id,  "SM 8.9 (Ada)" };
-        }
-    }
-
     bool init_runtime(ID3D12Device* device, int rw, int rh, int out_w, int out_h) {
+        if (device && dev && dev != device) {
+            log_msg("D3D12 device changed (%p -> %p); recreating pipeline", dev, device);
+            destroy();
+        }
         dev = device;
-        const char* active_arch = "SM 12.0";
         if (engine_is_preset_m(mode)) {
             if (!bpm::NvapiCubinApi::get().available()) return false;
             if (pipe_m) return pipe_m->ensure_resolution(rw, rh, out_w, out_h);
             if (init_attempted) return false;
             init_attempted = true;
             if (!ensure_model_m_loaded()) return false;
-            CubinCand cands[2];
-            get_cubin_order(
-                (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST      : IDR_CUBIN_M_EXACT,
-                (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST_SM89 : IDR_CUBIN_M_EXACT_SM89,
-                cands);
-            for (int ci = 0; ci < 2; ++ci) {
+            std::string gpu_name;
+            const GpuArch detected_arch = detect_gpu_arch_nvapi(gpu_name);
+            CubinCandidate cands[2]{};
+            const int ncands = get_cubin_candidates(mode, detected_arch, cands);
+            bool ok = false;
+            for (int i = 0; i < ncands; ++i) {
                 const uint8_t* cdata = nullptr;
                 uint32_t csize = 0;
-                if (!load_rcdata(cands[ci].res_id, cdata, csize)) continue;
+                if (!load_rcdata(cands[i].res_id, cdata, csize)) continue;
                 auto p = std::make_unique<bpm::NvapiCubinPipeline>();
                 if (p->init(dev, g_model_m, rw, rh, out_w, out_h, cdata, csize)) {
                     pipe_m = std::move(p);
-                    active_arch = cands[ci].arch_label;
+                    active_arch = cands[i].arch;
+                    ok = true;
                     break;
                 }
             }
-            if (!pipe_m) {
-                log_msg("WARNING: D3D12 Preset M pipeline init(%dx%d -> %dx%d) failed on SM 12.0 & SM 8.9 — falling back to Stock DLSS.",
-                        rw, rh, out_w, out_h);
+            if (!ok) {
+                log_msg("WARNING: D3D12 Preset M pipeline init(%dx%d -> %dx%d) failed on '%s' (%s)!",
+                        rw, rh, out_w, out_h, gpu_name.empty() ? "unknown GPU" : gpu_name.c_str(), gpu_arch_name(detected_arch));
                 return false;
             }
+            frame_idx = 0;
+            log_msg("Initialized D3D12 Odd DLSS [%s] on '%s' (%s): %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
+                    engine_mode_name(mode, active_arch),
+                    gpu_name.empty() ? "NVIDIA GPU" : gpu_name.c_str(),
+                    gpu_arch_name(active_arch),
+                    rw, rh, out_w, out_h,
+                    int(is_hdr), int(mv_low_res), int(mv_jittered), int(depth_inverted), int(auto_exposure));
+            return true;
         } else {
             if (!bpk::NvapiCubinApi::get().available()) return false;
             if (pipe_k) return pipe_k->ensure_resolution(rw, rh, out_w, out_h);
             if (init_attempted) return false;
             init_attempted = true;
             if (!ensure_model_k_loaded()) return false;
-            CubinCand cands[2];
-            get_cubin_order(IDR_CUBIN_K_FP8, IDR_CUBIN_K_FP8_SM89, cands);
-            // QAT weights already have SmoothQuant + GPTQ baked in -> apply_fp8_heuristics = !g_model_k_is_qat
+            std::string gpu_name;
+            const GpuArch detected_arch = detect_gpu_arch_nvapi(gpu_name);
+            CubinCandidate cands[2]{};
+            const int ncands = get_cubin_candidates(mode, detected_arch, cands);
             const bool fast_k = (mode == EngineMode::PresetK_Fast);
-            for (int ci = 0; ci < 2; ++ci) {
+            bool ok = false;
+            for (int i = 0; i < ncands; ++i) {
                 const uint8_t* cdata = nullptr;
                 uint32_t csize = 0;
-                if (!load_rcdata(cands[ci].res_id, cdata, csize)) continue;
+                if (!load_rcdata(cands[i].res_id, cdata, csize)) continue;
                 auto p = std::make_unique<bpk::NvapiKPipeline>();
+                // QAT weights already have SmoothQuant + GPTQ baked in -> apply_fp8_heuristics = !g_model_k_is_qat
                 if (p->init(dev, g_model_k, rw, rh, out_w, out_h, cdata, csize,
                             /*use_fp8=*/true, /*use_fast_l_tex=*/false, /*apply_fp8_heuristics=*/!g_model_k_is_qat,
                             /*use_l_quad_tex=*/false, /*fast_mode=*/fast_k)) {
                     pipe_k = std::move(p);
-                    active_arch = cands[ci].arch_label;
+                    active_arch = cands[i].arch;
+                    ok = true;
                     break;
                 }
             }
-            if (!pipe_k) {
-                log_msg("WARNING: D3D12 Preset K FP8 pipeline init(%dx%d -> %dx%d) failed on SM 12.0 & SM 8.9 — falling back to Stock DLSS.",
-                        rw, rh, out_w, out_h);
+            if (!ok) {
+                log_msg("WARNING: D3D12 Preset K FP8 pipeline init(%dx%d -> %dx%d) failed on '%s' (%s)!",
+                        rw, rh, out_w, out_h, gpu_name.empty() ? "unknown GPU" : gpu_name.c_str(), gpu_arch_name(detected_arch));
                 return false;
             }
+            frame_idx = 0;
+            log_msg("Initialized D3D12 Odd DLSS [%s] on '%s' (%s): %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
+                    engine_mode_name(mode, active_arch),
+                    gpu_name.empty() ? "NVIDIA GPU" : gpu_name.c_str(),
+                    gpu_arch_name(active_arch),
+                    rw, rh, out_w, out_h,
+                    int(is_hdr), int(mv_low_res), int(mv_jittered), int(depth_inverted), int(auto_exposure));
+            return true;
         }
-        frame_idx = 0;
-        log_msg("Initialized D3D12 Odd DLSS [%s | %s]: %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
-                engine_mode_name(mode), active_arch, rw, rh, out_w, out_h,
-                int(is_hdr), int(mv_low_res), int(mv_jittered), int(depth_inverted), int(auto_exposure));
-        return true;
     }
 
     void destroy() {
@@ -1358,6 +1464,7 @@ struct DlssD3D11Instance {
     bool preset_intercept = false;
     unsigned int requested_preset = 0;
     EngineMode mode = EngineMode::PresetM_Exact;
+    GpuArch active_arch = GpuArch::Unknown;
 
     bool is_hdr = true;
     bool mv_low_res = true;
@@ -1372,68 +1479,87 @@ struct DlssD3D11Instance {
     bool last_was_blackwell = false;
 
     bool init_runtime(ID3D11Device* device, int rw, int rh, int out_w, int out_h) {
+        if (device && dev && dev != device) {
+            log_msg("D3D11 device changed (%p -> %p); recreating pipeline", dev, device);
+            destroy();
+        }
         dev = device;
-        const char* active_arch = "SM 12.0";
         if (engine_is_preset_m(mode)) {
             if (!bpm::NvapiD3D11CubinApi::get().available()) return false;
             if (pipe_m) return pipe_m->ensure_resolution(rw, rh, out_w, out_h);
             if (init_attempted) return false;
             init_attempted = true;
             if (!ensure_model_m_loaded()) return false;
-            DlssD3D12Instance::CubinCand cands[2];
-            DlssD3D12Instance::get_cubin_order(
-                (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST      : IDR_CUBIN_M_EXACT,
-                (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST_SM89 : IDR_CUBIN_M_EXACT_SM89,
-                cands);
-            for (int ci = 0; ci < 2; ++ci) {
+            std::string gpu_name;
+            const GpuArch detected_arch = detect_gpu_arch_nvapi(gpu_name);
+            CubinCandidate cands[2]{};
+            const int ncands = get_cubin_candidates(mode, detected_arch, cands);
+            bool ok = false;
+            for (int i = 0; i < ncands; ++i) {
                 const uint8_t* cdata = nullptr;
                 uint32_t csize = 0;
-                if (!load_rcdata(cands[ci].res_id, cdata, csize)) continue;
+                if (!load_rcdata(cands[i].res_id, cdata, csize)) continue;
                 auto p = std::make_unique<bpm::NvapiD3D11CubinPipeline>();
                 if (p->init(dev, g_model_m, rw, rh, out_w, out_h, cdata, csize)) {
                     pipe_m = std::move(p);
-                    active_arch = cands[ci].arch_label;
+                    active_arch = cands[i].arch;
+                    ok = true;
                     break;
                 }
             }
-            if (!pipe_m) {
-                log_msg("WARNING: D3D11 Preset M pipeline init(%dx%d -> %dx%d) failed on SM 12.0 & SM 8.9 — falling back to Stock DLSS.",
-                        rw, rh, out_w, out_h);
+            if (!ok) {
+                log_msg("WARNING: D3D11 Preset M pipeline init(%dx%d -> %dx%d) failed on '%s' (%s)!",
+                        rw, rh, out_w, out_h, gpu_name.empty() ? "unknown GPU" : gpu_name.c_str(), gpu_arch_name(detected_arch));
                 return false;
             }
+            frame_idx = 0;
+            log_msg("Initialized D3D11 Odd DLSS [%s] on '%s' (%s): %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
+                    engine_mode_name(mode, active_arch),
+                    gpu_name.empty() ? "NVIDIA GPU" : gpu_name.c_str(),
+                    gpu_arch_name(active_arch),
+                    rw, rh, out_w, out_h,
+                    int(is_hdr), int(mv_low_res), int(mv_jittered), int(depth_inverted), int(auto_exposure));
+            return true;
         } else {
             if (!bpk::NvapiD3D11CubinApi::get().available()) return false;
             if (pipe_k) return pipe_k->ensure_resolution(rw, rh, out_w, out_h);
             if (init_attempted) return false;
             init_attempted = true;
             if (!ensure_model_k_loaded()) return false;
-            DlssD3D12Instance::CubinCand cands[2];
-            DlssD3D12Instance::get_cubin_order(IDR_CUBIN_K_FP8, IDR_CUBIN_K_FP8_SM89, cands);
+            std::string gpu_name;
+            const GpuArch detected_arch = detect_gpu_arch_nvapi(gpu_name);
+            CubinCandidate cands[2]{};
+            const int ncands = get_cubin_candidates(mode, detected_arch, cands);
             const bool fast_k = (mode == EngineMode::PresetK_Fast);
-            for (int ci = 0; ci < 2; ++ci) {
+            bool ok = false;
+            for (int i = 0; i < ncands; ++i) {
                 const uint8_t* cdata = nullptr;
                 uint32_t csize = 0;
-                if (!load_rcdata(cands[ci].res_id, cdata, csize)) continue;
+                if (!load_rcdata(cands[i].res_id, cdata, csize)) continue;
                 auto p = std::make_unique<bpk::NvapiD3D11KPipeline>();
                 if (p->init(dev, g_model_k, rw, rh, out_w, out_h, cdata, csize,
                             /*use_fp8=*/true, /*use_fast_l_tex=*/false, /*apply_fp8_heuristics=*/!g_model_k_is_qat,
                             /*fast_mode=*/fast_k)) {
                     pipe_k = std::move(p);
-                    active_arch = cands[ci].arch_label;
+                    active_arch = cands[i].arch;
+                    ok = true;
                     break;
                 }
             }
-            if (!pipe_k) {
-                log_msg("WARNING: D3D11 Preset K FP8 pipeline init(%dx%d -> %dx%d) failed on SM 12.0 & SM 8.9 — falling back to Stock DLSS.",
-                        rw, rh, out_w, out_h);
+            if (!ok) {
+                log_msg("WARNING: D3D11 Preset K FP8 pipeline init(%dx%d -> %dx%d) failed on '%s' (%s)!",
+                        rw, rh, out_w, out_h, gpu_name.empty() ? "unknown GPU" : gpu_name.c_str(), gpu_arch_name(detected_arch));
                 return false;
             }
+            frame_idx = 0;
+            log_msg("Initialized D3D11 Odd DLSS [%s] on '%s' (%s): %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
+                    engine_mode_name(mode, active_arch),
+                    gpu_name.empty() ? "NVIDIA GPU" : gpu_name.c_str(),
+                    gpu_arch_name(active_arch),
+                    rw, rh, out_w, out_h,
+                    int(is_hdr), int(mv_low_res), int(mv_jittered), int(depth_inverted), int(auto_exposure));
+            return true;
         }
-        frame_idx = 0;
-        log_msg("Initialized D3D11 Odd DLSS [%s | %s]: %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
-                engine_mode_name(mode), active_arch, rw, rh, out_w, out_h,
-                int(is_hdr), int(mv_low_res), int(mv_jittered), int(depth_inverted), int(auto_exposure));
-        return true;
     }
 
     void destroy() {
@@ -1449,32 +1575,57 @@ std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<DlssD3D12Instance>> 
 std::mutex g_d11_mtx;
 std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<DlssD3D11Instance>> g_d11_instances;
 
-void poll_toggle_hotkey() {
-    if (g_cfg.toggle_vk > 0 && (GetAsyncKeyState(g_cfg.toggle_vk) & 1)) {
-        bool now = !g_use_blackwell.load();
-        g_use_blackwell.store(now);
-        log_msg("HOTKEY TOGGLE (0x%X) -> Active Upscaler: %s",
-                g_cfg.toggle_vk,
-                now ? "BLACKWELL SM 12.0 (Preset N=M / Preset O=K FP8)" : "STOCK NVIDIA DLSS");
+static bool has_streamline_interposer() {
+    static std::atomic<int> s_state{-1}; // -1=unchecked, 0=no, 1=yes
+    int v = s_state.load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    bool loaded = (GetModuleHandleW(L"sl.interposer.dll") != nullptr);
+    s_state.store(loaded ? 1 : 0, std::memory_order_relaxed);
+    return loaded;
+}
+
+template <typename T>
+static T* unwrap_streamline_com(T* obj, bool& unwrapped) {
+    unwrapped = false;
+    if (!obj || !has_streamline_interposer()) return obj;
+    static const GUID kStreamlineUnwrapGuid = {
+        0xADEC44E2u, 0x61F0u, 0x45C3u, { 0xAD, 0x9F, 0x1B, 0x37, 0x37, 0x92, 0x84, 0xFF }
+    };
+    void* native_ptr = nullptr;
+    if (SUCCEEDED(obj->QueryInterface(kStreamlineUnwrapGuid, &native_ptr)) && native_ptr) {
+        T* native_t = reinterpret_cast<T*>(native_ptr);
+        native_t->Release();
+        if (native_t != obj) {
+            unwrapped = true;
+            return native_t;
+        }
     }
+    return obj;
 }
 
 bool eval_blackwell_d3d12(DlssD3D12Instance& inst, ID3D12GraphicsCommandList* cmd, const NVSDK_NGX_Parameter* params) {
+    g_last_breadcrumb.store("eval_d12_enter");
     if (!cmd || !params) return false;
-    D3D12_COMMAND_LIST_TYPE cmd_type = cmd->GetType();
+    bool cmd_unwrapped = false;
+    ID3D12GraphicsCommandList* native_cmd = unwrap_streamline_com(cmd, cmd_unwrapped);
+    D3D12_COMMAND_LIST_TYPE cmd_type = native_cmd->GetType();
     if (cmd_type != D3D12_COMMAND_LIST_TYPE_DIRECT && cmd_type != D3D12_COMMAND_LIST_TYPE_COMPUTE) return false;
 
-    ID3D12Resource* r_col = get_param_res(params, NVSDK_NGX_Parameter_Color);
-    ID3D12Resource* r_dep = get_param_res(params, NVSDK_NGX_Parameter_Depth);
-    ID3D12Resource* r_mv  = get_param_res(params, NVSDK_NGX_Parameter_MotionVectors);
-    ID3D12Resource* r_out = get_param_res(params, NVSDK_NGX_Parameter_Output);
-    ID3D12Resource* r_exp = get_param_res(params, NVSDK_NGX_Parameter_ExposureTexture);
+    bool res_u = false;
+    ID3D12Resource* r_col = unwrap_streamline_com(get_param_res(params, NVSDK_NGX_Parameter_Color), res_u);
+    ID3D12Resource* r_dep = unwrap_streamline_com(get_param_res(params, NVSDK_NGX_Parameter_Depth), res_u);
+    ID3D12Resource* r_mv  = unwrap_streamline_com(get_param_res(params, NVSDK_NGX_Parameter_MotionVectors), res_u);
+    ID3D12Resource* r_out = unwrap_streamline_com(get_param_res(params, NVSDK_NGX_Parameter_Output), res_u);
+    ID3D12Resource* r_exp = unwrap_streamline_com(get_param_res(params, NVSDK_NGX_Parameter_ExposureTexture), res_u);
     if (!r_col || !r_dep || !r_mv || !r_out) return false;
 
     ComPtr<ID3D12Device> dev_ref;
-    ID3D12Device* dev = inst.dev ? inst.dev : g_d3d12_device;
-    if (!dev && SUCCEEDED(cmd->GetDevice(IID_PPV_ARGS(&dev_ref)))) dev = dev_ref.Get();
+    ID3D12Device* dev = nullptr;
+    if (SUCCEEDED(native_cmd->GetDevice(IID_PPV_ARGS(&dev_ref))) && dev_ref) dev = dev_ref.Get();
+    if (!dev) dev = inst.dev ? inst.dev : g_d3d12_device;
     if (!dev) return false;
+    bool dev_unwrapped = false;
+    dev = unwrap_streamline_com(dev, dev_unwrapped);
 
     D3D12_RESOURCE_DESC dc = r_col->GetDesc();
     D3D12_RESOURCE_DESC dd = r_dep->GetDesc();
@@ -1528,28 +1679,43 @@ bool eval_blackwell_d3d12(DlssD3D12Instance& inst, ID3D12GraphicsCommandList* cm
     if (!inst.init_runtime(dev, rw, rh, ow, oh)) return false;
 
     if (inst.frame_idx == 0) {
-        log_msg("EvalFrame0(D3D12 %s): %dx%d -> %dx%d fmt(col=%d dep=%d mv=%d out=%d) sub(c=%u,%u d=%u,%u m=%u,%u o=%u,%u) preExp=%.3f mvS=(%.2f,%.2f) extExp=%d",
-                engine_mode_name(inst.mode), rw, rh, ow, oh,
+        log_msg("EvalFrame0(D3D12 %s): %dx%d -> %dx%d tex(c=%llux%u d=%llux%u m=%llux%u o=%llux%u) fmt(col=%d dep=%d mv=%d out=%d) sub(c=%u,%u d=%u,%u m=%u,%u o=%u,%u) preExp=%.3f mvS=(%.2f,%.2f) extExp=%d cmdType=%d unwrap(c=%d,d=%d)",
+                engine_mode_name(inst.mode, inst.active_arch), rw, rh, ow, oh,
+                (unsigned long long)dc.Width, dc.Height, (unsigned long long)dd.Width, dd.Height,
+                (unsigned long long)dm.Width, dm.Height, (unsigned long long)dout.Width, dout.Height,
                 int(dc.Format), int(dd.Format), int(dm.Format), int(dout.Format),
                 col_bx, col_by, dep_bx, dep_by, mv_bx, mv_by, out_bx, out_by,
-                pre_exp, mv_sx, mv_sy, int(r_exp != nullptr));
+                pre_exp, mv_sx, mv_sy, int(r_exp != nullptr), int(cmd_type), int(cmd_unwrapped), int(dev_unwrapped));
     }
 
     bool ok = false;
+    int launch_err = 0;
+    const char* launch_stg = "ok";
     if (inst.pipe_m) {
         ok = inst.pipe_m->evaluate(
-            cmd, r_col, r_dep, r_mv, r_out, r_exp,
+            native_cmd, r_col, r_dep, r_mv, r_out, r_exp,
             col_bx, col_by, dep_bx, dep_by, mv_bx, mv_by, out_bx, out_by,
             rw, rh, ow, oh, mv_w, mv_h,
             jx, jy, mv_sx, mv_sy, pre_exp, exp_scale,
             inst.is_hdr, inst.mv_low_res, inst.mv_jittered, inst.depth_inverted, inst.auto_exposure, reset);
+        launch_err = inst.pipe_m->last_launch_status();
+        launch_stg = inst.pipe_m->last_launch_stage();
     } else if (inst.pipe_k) {
         ok = inst.pipe_k->evaluate(
-            cmd, r_col, r_dep, r_mv, r_out, r_exp,
+            native_cmd, r_col, r_dep, r_mv, r_out, r_exp,
             col_bx, col_by, dep_bx, dep_by, mv_bx, mv_by, out_bx, out_by,
             rw, rh, ow, oh, mv_w, mv_h,
             jx, jy, mv_sx, mv_sy, pre_exp, exp_scale,
             inst.is_hdr, inst.mv_low_res, inst.mv_jittered, inst.depth_inverted, inst.auto_exposure, reset);
+        launch_err = inst.pipe_k->last_launch_status();
+        launch_stg = inst.pipe_k->last_launch_stage();
+    }
+    if (!ok) {
+        static std::atomic<int> s_err_logs{0};
+        if (s_err_logs.fetch_add(1) < 8) {
+            log_msg("WARNING: D3D12 %s evaluate() FAILED (nvapi_launch=%d stage=%s cmd=%p native=%p) -> falling back to Stock DLSS!",
+                    engine_mode_name(inst.mode, inst.active_arch), launch_err, launch_stg, cmd, native_cmd);
+        }
     }
     if (ok) {
         inst.frame_idx++;
@@ -1568,8 +1734,8 @@ bool eval_blackwell_d3d11(DlssD3D11Instance& inst, ID3D11DeviceContext* ctx, con
     if (!r_col || !r_dep || !r_mv || !r_out) return false;
 
     ComPtr<ID3D11Device> dev_ref;
-    ID3D11Device* dev = inst.dev ? inst.dev : g_d3d11_device;
-    if (!dev) { ctx->GetDevice(&dev_ref); dev = dev_ref.Get(); }
+    ctx->GetDevice(&dev_ref);
+    ID3D11Device* dev = dev_ref ? dev_ref.Get() : (inst.dev ? inst.dev : g_d3d11_device);
     if (!dev) return false;
 
     ComPtr<ID3D11Texture2D> tc, td, tm, tout;
@@ -1628,7 +1794,7 @@ bool eval_blackwell_d3d11(DlssD3D11Instance& inst, ID3D11DeviceContext* ctx, con
 
     if (inst.frame_idx == 0) {
         log_msg("EvalFrame0(D3D11 %s): %dx%d -> %dx%d fmt(col=%d dep=%d mv=%d out=%d) sub(c=%u,%u d=%u,%u m=%u,%u o=%u,%u) preExp=%.3f mvS=(%.2f,%.2f) extExp=%d",
-                engine_mode_name(inst.mode), rw, rh, ow, oh,
+                engine_mode_name(inst.mode, inst.active_arch), rw, rh, ow, oh,
                 int(dc.Format), int(dd.Format), int(dm.Format), int(dout.Format),
                 col_bx, col_by, dep_bx, dep_by, mv_bx, mv_by, out_bx, out_by,
                 pre_exp, mv_sx, mv_sy, int(r_exp != nullptr));
@@ -1651,8 +1817,22 @@ bool eval_blackwell_d3d11(DlssD3D11Instance& inst, ID3D11DeviceContext* ctx, con
             inst.is_hdr, inst.mv_low_res, inst.mv_jittered, inst.depth_inverted, inst.auto_exposure, reset);
     }
     if (ok) {
+        if (inst.frame_idx == 0) {
+            bool used_imm = inst.pipe_m ? inst.pipe_m->used_imm_ctx() : (inst.pipe_k ? inst.pipe_k->used_imm_ctx() : false);
+            bool fb_out   = inst.pipe_m ? inst.pipe_m->used_fallback_out() : (inst.pipe_k ? inst.pipe_k->used_fallback_out() : false);
+            uint32_t hcol = inst.pipe_m ? inst.pipe_m->last_h_col() : (inst.pipe_k ? inst.pipe_k->last_h_col() : 0u);
+            uint32_t sout = inst.pipe_m ? inst.pipe_m->last_s_out() : (inst.pipe_k ? inst.pipe_k->last_s_out() : 0u);
+            log_msg("EvalFrame0(D3D11 OK): ctxType=%d usedImm=%d fbOut=%d outBind=0x%X misc(c=0x%X d=0x%X m=0x%X o=0x%X) mips(c=%u o=%u) hCol=0x%X sOut=0x%X",
+                    int(ctx->GetType()), int(used_imm), int(fb_out), unsigned(dout.BindFlags),
+                    unsigned(dc.MiscFlags), unsigned(dd.MiscFlags), unsigned(dm.MiscFlags), unsigned(dout.MiscFlags),
+                    unsigned(dc.MipLevels), unsigned(dout.MipLevels), hcol, sout);
+        }
         inst.frame_idx++;
         inst.last_was_blackwell = true;
+    } else {
+        int32_t st = inst.pipe_m ? inst.pipe_m->last_launch_status() : (inst.pipe_k ? inst.pipe_k->last_launch_status() : 0);
+        log_msg("WARNING: D3D11 evaluate failed (ctxType=%d nvapiStatus=%d outBind=0x%X sameColOut=%d) -> falling back to Stock DLSS",
+                int(ctx->GetType()), int(st), unsigned(dout.BindFlags), int(r_col == r_out));
     }
     return ok;
 }
@@ -1891,8 +2071,25 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_CreateFeature(
     NVSDK_NGX_Result r = NVSDK_NGX_Result_FAIL_FeatureNotSupported;
     bool synth_handle = false;
     bool direct_snippet = false;
+    // When intercepting with Odd DLSS on a supported GPU (SM 8.9 / SM 12.0), avoid calling Stock DLSS
+    // CreateFeature so NVIDIA's unused ~200-350 MB temporal/weight VRAM isn't allocated alongside ours!
+    bool skip_stock_create = false;
+    if (InFeatureID == NVSDK_NGX_Feature_SuperSampling && pd.should_intercept && OutHandle) {
+        std::string gpu_nm;
+        GpuArch arch = detect_gpu_arch_nvapi(gpu_nm);
+        if (arch == GpuArch::SM120 || arch == GpuArch::SM89) {
+            bool weights_ok = engine_is_preset_m(pd.mode) ? ensure_model_m_loaded() : ensure_model_k_loaded();
+            if (weights_ok) skip_stock_create = true;
+        }
+    }
     auto fn = reinterpret_cast<PFN_D3D12_CreateFeature>(bpk_resolve_real_export(33));
-    {
+    if (skip_stock_create) {
+        struct BwSynthHandle { unsigned int id; };
+        auto* sh = new BwSynthHandle{ g_synth_handle_id.fetch_add(1) };
+        *OutHandle = reinterpret_cast<NVSDK_NGX_Handle*>(sh);
+        synth_handle = true;
+        r = NVSDK_NGX_Result_Success;
+    } else {
         ScopedPresetSanitizer sanitizer(InParameters, InFeatureID == NVSDK_NGX_Feature_SuperSampling && pd.should_intercept);
         if (fn) r = fn(InCmdList, InFeatureID, InParameters, OutHandle);
 
@@ -1954,11 +2151,12 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_CreateFeature(
         inst->handle = *OutHandle;
         inst->owns_synthetic_handle = synth_handle;
         inst->uses_direct_snippet = direct_snippet;
-        inst->dev = g_d3d12_device;
-        if (!inst->dev && InCmdList) {
+        inst->dev = nullptr;
+        if (InCmdList) {
             ComPtr<ID3D12Device> d;
-            if (SUCCEEDED(InCmdList->GetDevice(IID_PPV_ARGS(&d)))) inst->dev = d.Get();
+            if (SUCCEEDED(InCmdList->GetDevice(IID_PPV_ARGS(&d))) && d) inst->dev = d.Get();
         }
+        if (!inst->dev) inst->dev = g_d3d12_device;
         inst->max_rw = int(get_param_ui(InParameters, NVSDK_NGX_Parameter_Width, 0));
         inst->max_rh = int(get_param_ui(InParameters, NVSDK_NGX_Parameter_Height, 0));
         inst->ow     = int(get_param_ui(InParameters, NVSDK_NGX_Parameter_OutWidth, 0));
@@ -1974,17 +2172,16 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_CreateFeature(
         inst->requested_preset = pd.preset;
         inst->mode = pd.should_intercept ? pd.mode : EngineMode::PresetK_FP8;
 
-        log_msg("CreateFeature(D3D12 SuperSampling, handle=%p): %dx%d -> %dx%d Preset=%u (PQ=%d) -> %s",
-                *OutHandle, inst->max_rw, inst->max_rh, inst->ow, inst->oh, pd.preset, pd.pq,
+        log_msg("CreateFeature(D3D12 SuperSampling, handle=%p, dev=%p): %dx%d -> %dx%d Preset=%u (PQ=%d) -> %s",
+                *OutHandle, inst->dev, inst->max_rw, inst->max_rh, inst->ow, inst->oh, pd.preset, pd.pq,
                 inst->preset_intercept ? engine_mode_name(inst->mode) : "STOCK NVIDIA DLSS passthrough");
 
-        if (inst->preset_intercept && inst->dev && inst->max_rw >= 32 && inst->max_rh >= 32 && inst->ow >= 32 && inst->oh >= 32) {
-            inst->init_runtime(inst->dev, inst->max_rw, inst->max_rh, inst->ow, inst->oh);
-        }
-
+        // Defer init_runtime() to the first EvaluateFeature() call so we don't allocate/compile
+        // NVAPI CUBIN state while Stock CreateFeature's command list is still open in OptiScaler.
         std::lock_guard<std::mutex> lk(g_d12_mtx);
         g_d12_instances[*OutHandle] = std::move(inst);
     }
+    g_last_breadcrumb.store("create_d12_returned");
     return r;
 }
 
@@ -1992,8 +2189,6 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_EvaluateFeature(
     ID3D12GraphicsCommandList* InCmdList, const NVSDK_NGX_Handle* InFeatureHandle,
     const NVSDK_NGX_Parameter* InParameters, PFN_NVSDK_NGX_ProgressCallback InCallback)
 {
-    poll_toggle_hotkey();
-
     DlssD3D12Instance* inst = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_d12_mtx);
@@ -2001,7 +2196,7 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_EvaluateFeature(
         if (it != g_d12_instances.end()) inst = it->second.get();
     }
 
-    if (inst && ((inst->preset_intercept && g_use_blackwell.load()) || inst->owns_synthetic_handle)) {
+    if (inst && ((inst->preset_intercept && g_use_blackwell.load(std::memory_order_relaxed)) || inst->owns_synthetic_handle)) {
         if (eval_blackwell_d3d12(*inst, InCmdList, InParameters)) {
             return NVSDK_NGX_Result_Success;
         }
@@ -2013,21 +2208,27 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_EvaluateFeature(
             return g_direct_dlss.EvaluateFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
         }
     } else {
-        bool is_dlssg = false;
-        {
-            std::lock_guard<std::mutex> lk(g_dlssg_mtx);
-            is_dlssg = (g_direct_dlssg_handles.find(InFeatureHandle) != g_direct_dlssg_handles.end());
+        if (g_direct_dlssg.EvaluateFeature) {
+            bool is_dlssg = false;
+            {
+                std::lock_guard<std::mutex> lk(g_dlssg_mtx);
+                is_dlssg = !g_direct_dlssg_handles.empty() &&
+                           (g_direct_dlssg_handles.find(InFeatureHandle) != g_direct_dlssg_handles.end());
+            }
+            if (is_dlssg) {
+                return g_direct_dlssg.EvaluateFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
+            }
         }
-        if (is_dlssg && g_direct_dlssg.EvaluateFeature) {
-            return g_direct_dlssg.EvaluateFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
-        }
-        bool is_dlssd = false;
-        {
-            std::lock_guard<std::mutex> lk(g_dlssd_mtx);
-            is_dlssd = (g_direct_dlssd_handles.find(InFeatureHandle) != g_direct_dlssd_handles.end());
-        }
-        if (is_dlssd && g_direct_dlssd.EvaluateFeature) {
-            return g_direct_dlssd.EvaluateFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
+        if (g_direct_dlssd.EvaluateFeature) {
+            bool is_dlssd = false;
+            {
+                std::lock_guard<std::mutex> lk(g_dlssd_mtx);
+                is_dlssd = !g_direct_dlssd_handles.empty() &&
+                           (g_direct_dlssd_handles.find(InFeatureHandle) != g_direct_dlssd_handles.end());
+            }
+            if (is_dlssd) {
+                return g_direct_dlssd.EvaluateFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
+            }
         }
     }
 
@@ -2217,15 +2418,31 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D11_CreateFeature(
     NVSDK_NGX_Result r = NVSDK_NGX_Result_FAIL_FeatureNotSupported;
     bool synth_handle = false;
     bool direct_snippet = false;
+    bool skip_stock_create = false;
+    if (InFeatureID == NVSDK_NGX_Feature_SuperSampling && pd.should_intercept && OutHandle) {
+        std::string gpu_nm;
+        GpuArch arch = detect_gpu_arch_nvapi(gpu_nm);
+        if (arch == GpuArch::SM120 || arch == GpuArch::SM89) {
+            bool weights_ok = engine_is_preset_m(pd.mode) ? ensure_model_m_loaded() : ensure_model_k_loaded();
+            if (weights_ok) skip_stock_create = true;
+        }
+    }
     auto fn = reinterpret_cast<PFN_D3D11_CreateFeature>(bpk_resolve_real_export(18));
-    {
+    if (skip_stock_create) {
+        struct BwSynthHandle { unsigned int id; };
+        auto* sh = new BwSynthHandle{ g_synth_handle_id.fetch_add(1) };
+        *OutHandle = reinterpret_cast<NVSDK_NGX_Handle*>(sh);
+        synth_handle = true;
+        r = NVSDK_NGX_Result_Success;
+    } else {
         ScopedPresetSanitizer sanitizer(InParameters, InFeatureID == NVSDK_NGX_Feature_SuperSampling && pd.should_intercept);
         if (fn) r = fn(InDevCtx, InFeatureID, InParameters, OutHandle);
 
         if (NVSDK_NGX_FAILED(r) && InFeatureID == NVSDK_NGX_Feature_SuperSampling && OutHandle) {
-            ID3D11Device* dev_for_snip = g_d3d11_device;
-            ComPtr<ID3D11Device> dref;
-            if (!dev_for_snip && InDevCtx) { InDevCtx->GetDevice(&dref); dev_for_snip = dref.Get(); }
+        ID3D11Device* dev_for_snip = nullptr;
+        ComPtr<ID3D11Device> dref;
+        if (InDevCtx) { InDevCtx->GetDevice(&dref); dev_for_snip = dref.Get(); }
+        if (!dev_for_snip) dev_for_snip = g_d3d11_device;
             if (dev_for_snip && InParameters && g_direct_dlss.ensure_ready_d3d11(dev_for_snip, InParameters)) {
                 NVSDK_NGX_Handle* sh = nullptr;
                 NVSDK_NGX_Result sr = g_direct_dlss.D11_CreateFeature(InDevCtx, InFeatureID, InParameters, &sh);
@@ -2250,12 +2467,13 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D11_CreateFeature(
         inst->handle = *OutHandle;
         inst->owns_synthetic_handle = synth_handle;
         inst->uses_direct_snippet = direct_snippet;
-        inst->dev = g_d3d11_device;
-        if (!inst->dev && InDevCtx) {
+        inst->dev = nullptr;
+        if (InDevCtx) {
             ComPtr<ID3D11Device> d;
             InDevCtx->GetDevice(&d);
-            inst->dev = d.Get();
+            if (d) inst->dev = d.Get();
         }
+        if (!inst->dev) inst->dev = g_d3d11_device;
         inst->max_rw = int(get_param_ui(InParameters, NVSDK_NGX_Parameter_Width, 0));
         inst->max_rh = int(get_param_ui(InParameters, NVSDK_NGX_Parameter_Height, 0));
         inst->ow     = int(get_param_ui(InParameters, NVSDK_NGX_Parameter_OutWidth, 0));
@@ -2271,17 +2489,15 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D11_CreateFeature(
         inst->requested_preset = pd.preset;
         inst->mode = pd.should_intercept ? pd.mode : EngineMode::PresetK_FP8;
 
-        log_msg("CreateFeature(D3D11 SuperSampling, handle=%p): %dx%d -> %dx%d Preset=%u (PQ=%d) -> %s",
-                *OutHandle, inst->max_rw, inst->max_rh, inst->ow, inst->oh, pd.preset, pd.pq,
+        log_msg("CreateFeature(D3D11 SuperSampling, handle=%p, dev=%p): %dx%d -> %dx%d Preset=%u (PQ=%d) -> %s",
+                *OutHandle, inst->dev, inst->max_rw, inst->max_rh, inst->ow, inst->oh, pd.preset, pd.pq,
                 inst->preset_intercept ? engine_mode_name(inst->mode) : "STOCK NVIDIA DLSS passthrough");
 
-        if (inst->preset_intercept && inst->dev && inst->max_rw >= 32 && inst->max_rh >= 32 && inst->ow >= 32 && inst->oh >= 32) {
-            inst->init_runtime(inst->dev, inst->max_rw, inst->max_rh, inst->ow, inst->oh);
-        }
-
+        // Defer init_runtime() to the first EvaluateFeature() call on the live render context.
         std::lock_guard<std::mutex> lk(g_d11_mtx);
         g_d11_instances[*OutHandle] = std::move(inst);
     }
+    g_last_breadcrumb.store("create_d11_returned");
     return r;
 }
 
@@ -2289,14 +2505,13 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D11_EvaluateFeature(
     ID3D11DeviceContext* InDevCtx, const NVSDK_NGX_Handle* InFeatureHandle,
     const NVSDK_NGX_Parameter* InParameters, PFN_NVSDK_NGX_ProgressCallback InCallback)
 {
-    poll_toggle_hotkey();
     DlssD3D11Instance* inst = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_d11_mtx);
         auto it = g_d11_instances.find(InFeatureHandle);
         if (it != g_d11_instances.end()) inst = it->second.get();
     }
-    if (inst && ((inst->preset_intercept && g_use_blackwell.load()) || inst->owns_synthetic_handle)) {
+    if (inst && ((inst->preset_intercept && g_use_blackwell.load(std::memory_order_relaxed)) || inst->owns_synthetic_handle)) {
         if (eval_blackwell_d3d11(*inst, InDevCtx, InParameters)) {
             return NVSDK_NGX_Result_Success;
         }

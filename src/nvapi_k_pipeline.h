@@ -19,6 +19,7 @@
 #include "k_pack_sm120.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -276,16 +277,18 @@ public:
 
         if (!pack_and_upload_weights(model, use_fp8)) { destroy(); return false; }
 
-        // Descriptor heaps: 0..7 internal (4 SRV + 4 UAV), 16..95 game ring (16 x 5)
+        // Descriptor heaps: 0..15 internal, 16..255 persistent game SRV/UAV handle cache (240 slots)
         srv_inc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         smp_inc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
         {
             D3D12_DESCRIPTOR_HEAP_DESC hd{};
             hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            hd.NumDescriptors = 96;
+            hd.NumDescriptors = 256;
             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             if (FAILED(dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_heap_)))) { destroy(); return false; }
         }
+        cache_gen_ = next_cache_gen();
+        next_cache_slot_ = 16;
         {
             D3D12_DESCRIPTOR_HEAP_DESC sd{};
             sd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
@@ -343,7 +346,8 @@ public:
             alloc_off(off_mv_dil_,    max_rpx * 4);
             alloc_off(off_L_[0],      l_bytes);
             alloc_off(off_L_[1],      l_bytes);
-            alloc_off(off_X0_,        lv_tok(0) * 16 * 2);
+            alloc_off(off_X0_,        std::max(lv_tok(0) * 16 * 2, size_t(2 * Bh_) * (2 * Bw_) * 4));
+            off_head_pix_ = off_X0_; // head_pix is only written by d0 long after X0 is consumed by e0!
             alloc_off(off_S_[0],      lv_tok(0) * 32 * 2);
             alloc_off(off_S_[1],      lv_tok(1) * 64 * 2);
             alloc_off(off_S_[2],      lv_tok(2) * 64 * 2);
@@ -352,7 +356,6 @@ public:
             size_t scratch_sz = std::max(lv_tok(1) * 64 * 2, lv_tok(2) * 96 * 2);
             alloc_off(off_A_,         scratch_sz);
             alloc_off(off_B_,         scratch_sz);
-            alloc_off(off_head_pix_,  size_t(2 * Bh_) * (2 * Bw_) * 4);
 
             act_buf_.Reset();
             D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
@@ -457,35 +460,77 @@ public:
 
         if (!ensure_resolution(rw, rh, ow, oh)) return false;
 
-        const int base = 16 + ring_idx_ * 5;
-        ring_idx_ = (ring_idx_ + 1) & 15;
+        // Zero-ref per-resource NVAPI handle cache (avoids 4x CreateSRV/UAV + 4x GetCudaTex/Surf every frame!)
+        struct CachedHandle {
+            uint64_t gen;
+            uint64_t w;
+            uint32_t h;
+            uint32_t fmt;
+            NvU32    handle;
+            uint32_t pad;
+        };
+        static const GUID kSrvCacheGuid = { 0x6F4A9C11u, 0x8D2Bu, 0x4E31u, { 0x91, 0x7A, 0x3C, 0xB2, 0x55, 0x10, 0x4E, 0x01 } };
+        static const GUID kUavCacheGuid = { 0x6F4A9C11u, 0x8D2Bu, 0x4E31u, { 0x91, 0x7A, 0x3C, 0xB2, 0x55, 0x10, 0x4E, 0x02 } };
 
-        auto make_srv = [&](ID3D12Resource* res, DXGI_FORMAT raw_fmt, int slot, NvU32& h_out) -> bool {
+        auto alloc_cache_slot = [&]() -> int {
+            if (next_cache_slot_ >= 256) {
+                cache_gen_ = next_cache_gen();
+                next_cache_slot_ = 16;
+            }
+            return next_cache_slot_++;
+        };
+
+        auto get_or_make_srv = [&](ID3D12Resource* res, const D3D12_RESOURCE_DESC& rdesc, NvU32& h_out) -> bool {
+            DXGI_FORMAT vfmt = to_srv_format(rdesc.Format);
+            CachedHandle ch{};
+            UINT sz = sizeof(ch);
+            if (SUCCEEDED(res->GetPrivateData(kSrvCacheGuid, &sz, &ch)) && sz == sizeof(ch) &&
+                ch.gen == cache_gen_ && ch.w == rdesc.Width && ch.h == rdesc.Height && ch.fmt == uint32_t(vfmt)) {
+                h_out = ch.handle;
+                return true;
+            }
+            int slot = alloc_cache_slot();
             D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
-            sd.Format = to_srv_format(raw_fmt);
+            sd.Format = vfmt;
             sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             sd.Texture2D.MipLevels = 1;
             dev_->CreateShaderResourceView(res, &sd, srv_cpu(slot));
-            return api.GetTex(dev_, srv_cpu(slot), smp_cpu(1), &h_out) == 0;
+            if (api.GetTex(dev_, srv_cpu(slot), smp_cpu(1), &h_out) != 0) return false;
+            ch = { cache_gen_, rdesc.Width, rdesc.Height, uint32_t(vfmt), h_out, 0u };
+            res->SetPrivateData(kSrvCacheGuid, sizeof(ch), &ch);
+            return true;
+        };
+
+        auto get_or_make_uav = [&](ID3D12Resource* res, const D3D12_RESOURCE_DESC& rdesc, DXGI_FORMAT ufmt, NvU32& s_handle) -> bool {
+            CachedHandle ch{};
+            UINT sz = sizeof(ch);
+            if (SUCCEEDED(res->GetPrivateData(kUavCacheGuid, &sz, &ch)) && sz == sizeof(ch) &&
+                ch.gen == cache_gen_ && ch.w == rdesc.Width && ch.h == rdesc.Height && ch.fmt == uint32_t(ufmt)) {
+                s_handle = ch.handle;
+                return true;
+            }
+            int slot = alloc_cache_slot();
+            D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format = ufmt;
+            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            dev_->CreateUnorderedAccessView(res, nullptr, &ud, srv_cpu(slot));
+            if (api.GetSurf(dev_, srv_cpu(slot), &s_handle) != 0) return false;
+            ch = { cache_gen_, rdesc.Width, rdesc.Height, uint32_t(ufmt), s_handle, 0u };
+            res->SetPrivateData(kUavCacheGuid, sizeof(ch), &ch);
+            return true;
         };
 
         NvU32 h_col = 0, h_dep = 0, h_mv = 0, h_exp = 0, s_out = 0;
-        if (!make_srv(r_col, dc.Format, base + 0, h_col)) return false;
-        if (!make_srv(r_dep, dd.Format, base + 1, h_dep)) return false;
-        if (!make_srv(r_mv,  dm.Format, base + 2, h_mv))  return false;
+        if (!get_or_make_srv(r_col, dc, h_col)) return false;
+        if (!get_or_make_srv(r_dep, dd, h_dep)) return false;
+        if (!get_or_make_srv(r_mv,  dm, h_mv))  return false;
         bool has_ext_exp = (!auto_exposure && r_exp != nullptr);
         if (has_ext_exp) {
             D3D12_RESOURCE_DESC de = r_exp->GetDesc();
-            if (!make_srv(r_exp, de.Format, base + 3, h_exp)) has_ext_exp = false;
+            if (!get_or_make_srv(r_exp, de, h_exp)) has_ext_exp = false;
         }
-        {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
-            ud.Format = out_uav_fmt;
-            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            dev_->CreateUnorderedAccessView(r_out, nullptr, &ud, srv_cpu(base + 4));
-            if (api.GetSurf(dev_, srv_cpu(base + 4), &s_out) != 0) return false;
-        }
+        if (!get_or_make_uav(r_out, dout, out_uav_fmt, s_out)) return false;
 
         const int cur_p = ping_;
         const int nxt_p = ping_ ^ 1;
@@ -504,6 +549,26 @@ public:
             ub.UAV.pResource = r;
             cmd->ResourceBarrier(1, &ub);
         };
+        last_launch_status_ = 0;
+        last_launch_stage_ = "ok";
+        auto launch_ok = [&](NVDX_ObjectHandle sh, UINT gx, UINT gy, UINT gz, const void* p, UINT sz, const char* stg) -> bool {
+            auto st = api.Launch(cmd, sh, gx, gy, gz, p, sz);
+            if (st != 0) {
+                last_launch_status_ = int(st);
+                last_launch_stage_ = stg;
+                return false;
+            }
+            return true;
+        };
+
+        if (!weights_uploaded_ && weights_upload_buf_) {
+            cmd->CopyBufferRegion(weights_buf_.Get(), 0, weights_upload_buf_.Get(), 0, weights_blob_sz_);
+            D3D12_RESOURCE_BARRIER wb = trans(weights_buf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            cmd->ResourceBarrier(1, &wb);
+            weights_uploaded_ = true;
+        } else if (weights_uploaded_ && weights_upload_buf_ && frame_idx_ >= 4) {
+            weights_upload_buf_.Reset();
+        }
 
         if (needs_clear_) {
             KClearArgs ca{};
@@ -520,7 +585,7 @@ public:
             ca.s_L1  = (use_fast_l_tex_ || use_l_quad_tex_) ? s_L_[1] : 0u;
             ca.W16 = W16_; ca.H16 = H16_; ca.Bw = Bw_; ca.Bh = Bh_;
             int mw = std::max(W16_, Bw_), mh = std::max(H16_, Bh_);
-            api.Launch(cmd, sh_clear_, UINT((mw + 15) / 16), UINT((mh + 15) / 16), 1, &ca, sizeof(ca));
+            if (!launch_ok(sh_clear_, UINT((mw + 15) / 16), UINT((mh + 15) / 16), 1, &ca, sizeof(ca), "bpk_clear")) return false;
 
             D3D12_RESOURCE_BARRIER b[4]{};
             b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[0].UAV.pResource = nullptr;
@@ -571,7 +636,7 @@ public:
             ea.reset = reset ? 1 : 0;
             ea.first_frame = first_frame_ ? 1 : 0;
             UINT gx = (ea.use_auto_exp) ? 16u : 1u;
-            api.Launch(cmd, sh_expo_, gx, 1, 1, &ea, sizeof(ea));
+            if (!launch_ok(sh_expo_, gx, 1, 1, &ea, sizeof(ea), "bpk_expo")) return false;
             uav_bar(act_buf_.Get());
         }
         mark_ts(1);
@@ -620,7 +685,7 @@ public:
             bool fused_color_ok = (!reset && float(rw_) <= 0.68f * float(ow_) && float(rh_) <= 0.68f * float(oh_) &&
                                    fabsf(jx) <= 0.5f && fabsf(jy) <= 0.5f && 4 * Bw_ >= ow_ && 4 * Bh_ >= oh_);
             if (!fused_color_ok) {
-                api.Launch(cmd, sh_out_color_, UINT((rw_ * rh_ + 255) / 256), 1, 1, &ia, sizeof(ia));
+                if (!launch_ok(sh_out_color_, UINT((rw_ * rh_ + 255) / 256), 1, 1, &ia, sizeof(ia), "bpk_out_color")) return false;
                 ia.d_ctap = 0; // don't duplicate stores inside tiled kernel
                 ia.s_ctap = 0;
                 ia.d_mv_dil = 0;
@@ -636,7 +701,7 @@ public:
             NVDX_ObjectHandle sh_in = use_in_hdr
                 ? ((fast_mode_ && sh_in_tiled_hdr_fast_) ? sh_in_tiled_hdr_fast_ : sh_in_tiled_hdr_)
                 : sh_in_tiled_;
-            api.Launch(cmd, sh_in, ntx, nty, 1, &ia, sizeof(ia));
+            if (!launch_ok(sh_in, ntx, nty, 1, &ia, sizeof(ia), "bpk_in_tiled")) return false;
             if (use_ctap_tex_) {
                 D3D12_RESOURCE_BARRIER ib[2]{};
                 ib[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; ib[0].UAV.pResource = act_buf_.Get();
@@ -701,24 +766,27 @@ public:
             return sa;
         };
 
-        auto launch_single_stage = [&](int i) {
+        auto launch_single_stage = [&](int i) -> bool {
             KStageArgs sa = fill_stage_args(i);
+            bool ok = false;
             if (stage_g_[i] > 1) {
-                api.Launch(cmd, sh_stage_[i], UINT((sa.nwx + stage_g_[i] - 1) / stage_g_[i]), UINT(sa.nwy), 1, &sa, sizeof(sa));
+                ok = launch_ok(sh_stage_[i], UINT((sa.nwx + stage_g_[i] - 1) / stage_g_[i]), UINT(sa.nwy), 1, &sa, sizeof(sa), "bpk_stage_g2");
             } else if (sh_stage_w2_[i] && sa.nwx * sa.nwy <= 52) {
-                api.Launch(cmd, sh_stage_w2_[i], UINT(sa.nwx), UINT(sa.nwy), 1, &sa, sizeof(sa));
+                ok = launch_ok(sh_stage_w2_[i], UINT(sa.nwx), UINT(sa.nwy), 1, &sa, sizeof(sa), "bpk_stage_w2");
             } else {
-                api.Launch(cmd, sh_stage_[i], UINT(sa.nwx), UINT(sa.nwy), 1, &sa, sizeof(sa));
+                ok = launch_ok(sh_stage_[i], UINT(sa.nwx), UINT(sa.nwy), 1, &sa, sizeof(sa), "bpk_stage");
             }
+            if (!ok) return false;
             uav_bar(act_buf_.Get());
             mark_ts(UINT(3 + i));
+            return true;
         };
 
         if (sh_persist_mid_) {
-            launch_single_stage(0); // e0
-            launch_single_stage(1); // e1
-            launch_single_stage(2); // e2
-            launch_single_stage(3); // e3
+            if (!launch_single_stage(0)) return false; // e0
+            if (!launch_single_stage(1)) return false; // e1
+            if (!launch_single_stage(2)) return false; // e2
+            if (!launch_single_stage(3)) return false; // e3
 
             KPersistMidArgs pma{};
             pma.st[2] = fill_stage_args(4); // e4
@@ -734,21 +802,23 @@ public:
 
                 mark_ts(UINT(3 + 4));
                 mark_ts(UINT(3 + 5));
-                api.Launch(cmd, sh_persist_mid_, ncta, 1, 1, &pma, sizeof(pma));
+                if (!launch_ok(sh_persist_mid_, ncta, 1, 1, &pma, sizeof(pma), "bpk_persist_mid")) return false;
                 uav_bar(act_buf_.Get());
                 mark_ts(UINT(3 + 6));
             } else {
-                launch_single_stage(4);
-                launch_single_stage(5);
-                launch_single_stage(6);
+                if (!launch_single_stage(4)) return false;
+                if (!launch_single_stage(5)) return false;
+                if (!launch_single_stage(6)) return false;
             }
 
-            launch_single_stage(7);  // d3
-            launch_single_stage(8);  // d2
-            launch_single_stage(9);  // d1
-            launch_single_stage(10); // d0
+            if (!launch_single_stage(7))  return false; // d3
+            if (!launch_single_stage(8))  return false; // d2
+            if (!launch_single_stage(9))  return false; // d1
+            if (!launch_single_stage(10)) return false; // d0
         } else {
-            for (int i = 0; i < 11; ++i) launch_single_stage(i);
+            for (int i = 0; i < 11; ++i) {
+                if (!launch_single_stage(i)) return false;
+            }
         }
 
         // 13. Output Reconstruction Stage (bpk_out_pixel_c -> Game Output UAV + Hc_out + L_out)
@@ -806,7 +876,7 @@ public:
                     else if (!fast_mode_ && sh_out_pix_hdr_r11_) sh_out = sh_out_pix_hdr_r11_;
                 }
             }
-            api.Launch(cmd, sh_out, gx, 1, 1, &oa, sizeof(oa));
+            if (!launch_ok(sh_out, gx, 1, 1, &oa, sizeof(oa), "bpk_out_pixel")) return false;
         }
 
         // Flip ping-pong temporal textures: cur SRV -> UAV, nxt UAV -> SRV (+ tex_ctap SRV -> UAV)
@@ -840,6 +910,8 @@ public:
     uint64_t off_x0() const { return off_X0_; }
     int Bw() const { return Bw_; }
     int Bh() const { return Bh_; }
+    int last_launch_status() const { return last_launch_status_; }
+    const char* last_launch_stage() const { return last_launch_stage_; }
 
     void destroy() {
         auto& api = NvapiCubinApi::get();
@@ -857,6 +929,9 @@ public:
         act_buf_.Reset();
         sync_buf_.Reset();
         weights_buf_.Reset();
+        weights_upload_buf_.Reset();
+        weights_blob_sz_ = 0;
+        weights_uploaded_ = false;
         srv_heap_.Reset();
         smp_heap_.Reset();
         dev_ = nullptr;
@@ -866,7 +941,14 @@ public:
 private:
     ID3D12Device* dev_ = nullptr;
     int rw_ = 0, rh_ = 0, max_rw_ = 0, max_rh_ = 0, ow_ = 0, oh_ = 0, W16_ = 0, H16_ = 0, Bw_ = 0, Bh_ = 0;
-    int ping_ = 0, frame_idx_ = 0, ring_idx_ = 0;
+    int ping_ = 0, frame_idx_ = 0, next_cache_slot_ = 16;
+    uint64_t cache_gen_ = 0;
+    static uint64_t next_cache_gen() {
+        static std::atomic<uint64_t> s_gen{1};
+        return s_gen.fetch_add(1, std::memory_order_relaxed);
+    }
+    int last_launch_status_ = 0;
+    const char* last_launch_stage_ = "ok";
     uint32_t persist_sync_gen_ = 0;
     int persist_ctas_ = 24;
     bool needs_clear_ = true, first_frame_ = true, use_fp8_ = false, fast_mode_ = false, use_ctap_tex_ = false, use_fast_l_tex_ = false, use_l_quad_tex_ = false, apply_fp8_heuristics_ = true;
@@ -880,7 +962,9 @@ private:
     NVDX_ObjectHandle sh_stage_w2_[11]{};
     int stage_g_[11]{};
 
-    ComPtr<ID3D12Resource> weights_buf_;
+    ComPtr<ID3D12Resource> weights_buf_, weights_upload_buf_;
+    size_t weights_blob_sz_ = 0;
+    bool weights_uploaded_ = false;
     uint64_t w_base_va_ = 0;
     KPackedWeightLayout wl_{};
 
@@ -919,42 +1003,15 @@ private:
                                                  D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&weights_buf_)))) return false;
         w_base_va_ = weights_buf_->GetGPUVirtualAddress();
 
-        ComPtr<ID3D12Resource> up;
+        weights_upload_buf_.Reset();
         if (FAILED(dev_->CreateCommittedResource(&hp_up, D3D12_HEAP_FLAG_NONE, &rd,
-                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&up)))) return false;
+                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&weights_upload_buf_)))) return false;
         void* p_up = nullptr;
-        if (FAILED(up->Map(0, nullptr, &p_up))) return false;
+        if (FAILED(weights_upload_buf_->Map(0, nullptr, &p_up))) return false;
         std::memcpy(p_up, blob.data(), blob_sz);
-        up->Unmap(0, nullptr);
-
-        D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        ComPtr<ID3D12CommandQueue> q;
-        ComPtr<ID3D12CommandAllocator> ca;
-        ComPtr<ID3D12GraphicsCommandList> cl;
-        ComPtr<ID3D12Fence> f;
-        if (FAILED(dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) ||
-            FAILED(dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca))) ||
-            FAILED(dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca.Get(), nullptr, IID_PPV_ARGS(&cl))) ||
-            FAILED(dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)))) return false;
-
-        cl->CopyBufferRegion(weights_buf_.Get(), 0, up.Get(), 0, blob_sz);
-        D3D12_RESOURCE_BARRIER rb{};
-        rb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        rb.Transition.pResource = weights_buf_.Get();
-        rb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        rb.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        rb.Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        cl->ResourceBarrier(1, &rb);
-        cl->Close();
-        ID3D12CommandList* cls[1] = { cl.Get() };
-        q->ExecuteCommandLists(1, cls);
-        q->Signal(f.Get(), 1);
-        if (f->GetCompletedValue() < 1) {
-            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            f->SetEventOnCompletion(1, ev);
-            WaitForSingleObject(ev, 5000);
-            CloseHandle(ev);
-        }
+        weights_upload_buf_->Unmap(0, nullptr);
+        weights_blob_sz_ = blob_sz;
+        weights_uploaded_ = false;
         return true;
     }
 };

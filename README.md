@@ -8,7 +8,7 @@ Faster **DLSS 4 Preset K** and **DLSS 4.5 Preset M** optimized for **NVIDIA RTX 
 
 ## Quick Setup (2 Steps)
 
-1. **Download** `Odd-DLSS-v1.1.zip` from [Releases](../../releases) and drop **`nvngx.dll`** into your game folder (next to the game `.exe`, OptiScaler, and stock `nvngx_dlss.dll` `310.5+`).
+1. **Download** `Odd-DLSS-v1.2.zip` from [Releases](../../releases) and drop **`nvngx.dll`** into your game folder (next to the game `.exe`, OptiScaler, and stock `nvngx_dlss.dll` `310.5+`).
    - **Keep the game's original `nvngx_dlss.dll` untouched.**
 2. **Launch the game** → press **`Insert`** (OptiScaler) → enable **Render Presets Override** → pick **Preset A**, **Preset N**, or **Preset O**.
    - *(On older OptiScaler versions, if `blackwell_nvngx.log` isn't created, set `NvngxPath=nvngx.dll` under `[Libraries]` in `OptiScaler.ini`.)*
@@ -23,7 +23,6 @@ Faster **DLSS 4 Preset K** and **DLSS 4.5 Preset M** optimized for **NVIDIA RTX 
 | **Preset N (`14`)** | **DLSS 4.5 Preset M — v1.6.1 Exact (Pure-FP8)** | Near-lossless Preset M quality (`52.94 dB`, `0` outliers) at `~1.20×–1.22×` faster than stock M. |
 | **Preset O (`15`)** | **DLSS 4.5 Preset M — v1.6.1 Fast (Pure-FP8)** | Faster Preset M (`~1.34×–1.38×` faster than stock M) with `48.46 dB` parity. |
 | **Presets B–M / Default** | **Stock NVIDIA DLSS** | 100% unmodified passthrough (native DLSS Frame Generation works untouched). |
-| **`F9` Key (In-Game)** | **Live A/B Toggle** | Instant toggle vs Stock DLSS (`Preset A ↔ Stock K`, `Preset N / O ↔ Stock M`). |
 
 ---
 

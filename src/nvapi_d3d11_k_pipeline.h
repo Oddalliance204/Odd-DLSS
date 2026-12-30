@@ -410,8 +410,14 @@ public:
 
         if (!ensure_resolution(rw, rh, ow, oh)) return false;
 
-        ComPtr<ID3D11ShaderResourceView> srv_col, srv_dep, srv_mv, srv_exp;
-        ComPtr<ID3D11UnorderedAccessView> uav_out;
+        FrameViews& fv = view_ring_[view_ring_idx_];
+        view_ring_idx_ = (view_ring_idx_ + 1) & 15;
+        fv.srv_col.Reset(); fv.srv_dep.Reset(); fv.srv_mv.Reset(); fv.srv_exp.Reset(); fv.uav_out.Reset();
+        auto& srv_col = fv.srv_col;
+        auto& srv_dep = fv.srv_dep;
+        auto& srv_mv  = fv.srv_mv;
+        auto& srv_exp = fv.srv_exp;
+        auto& uav_out = fv.uav_out;
         NvU32 h_col = 0, h_dep = 0, h_mv = 0, h_exp = 0, s_out = 0;
         NVDX_ObjectHandle hr_col = nullptr, hr_dep = nullptr, hr_mv = nullptr, hr_exp = nullptr, hr_out = nullptr;
 
@@ -444,6 +450,9 @@ public:
         }
 
         const bool use_fallback_out = (dout.BindFlags & D3D11_BIND_UNORDERED_ACCESS) == 0;
+        last_used_fallback_out_ = use_fallback_out;
+        last_h_col_ = h_col;
+        last_s_out_ = 0;
         UINT eff_out_bx = out_bx, eff_out_by = out_by;
         ID3D11Resource* dst_uav_res = r_out;
         if (use_fallback_out) {
@@ -473,10 +482,39 @@ public:
             ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
             if (api.CreateUAV(dev_, dst_uav_res, &ud, &uav_out, &s_out) != 0) return false;
             if (api.GetResHandle(dev_, dst_uav_res, &hr_out) != 0 || !hr_out) return false;
+            last_s_out_ = s_out;
         }
 
         const int cur_p = ping_;
         const int nxt_p = ping_ ^ 1;
+
+        ComPtr<ID3D11DeviceContext> imm_ctx;
+        ID3D11DeviceContext* launch_ctx = ctx;
+        last_launch_status_ = 0;
+        used_imm_ctx_ = false;
+        auto do_launch = [&](NVDX_ObjectHandle sh, UINT gx, UINT gy, UINT gz,
+                             const void* params, NvU32 psize,
+                             const NVDX_ObjectHandle* rd, NvU32 nrd,
+                             const NVDX_ObjectHandle* wr, NvU32 nwr) -> bool {
+            int32_t st = api.Launch(launch_ctx, sh, gx, gy, gz, params, psize, rd, nrd, wr, nwr);
+            if (st != 0 && !used_imm_ctx_ && ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+                dev_->GetImmediateContext(&imm_ctx);
+                if (imm_ctx && imm_ctx.Get() != launch_ctx) {
+                    int32_t st2 = api.Launch(imm_ctx.Get(), sh, gx, gy, gz, params, psize, rd, nrd, wr, nwr);
+                    if (st2 == 0) {
+                        launch_ctx = imm_ctx.Get();
+                        used_imm_ctx_ = true;
+                        return true;
+                    }
+                    st = st2;
+                }
+            }
+            if (st != 0) {
+                last_launch_status_ = st;
+                return false;
+            }
+            return true;
+        };
 
         if (needs_clear_) {
             KClearArgs ca{};
@@ -501,8 +539,8 @@ public:
             };
             NvU32 nwr = use_fast_l_tex_ ? 8u : 6u;
             int mw = std::max(W16_, Bw_), mh = std::max(H16_, Bh_);
-            api.Launch(ctx, sh_clear_, UINT((mw + 15) / 16), UINT((mh + 15) / 16), 1, &ca, sizeof(ca),
-                       nullptr, 0, wr, nwr);
+            if (!do_launch(sh_clear_, UINT((mw + 15) / 16), UINT((mh + 15) / 16), 1, &ca, sizeof(ca),
+                           nullptr, 0, wr, nwr)) return false;
             needs_clear_ = false;
         }
 
@@ -539,7 +577,7 @@ public:
             UINT gx = (ea.use_auto_exp) ? 16u : 1u;
             NVDX_ObjectHandle rd[2] = { hr_col, hr_exp };
             NVDX_ObjectHandle wr[1] = { h_act_buf_ };
-            api.Launch(ctx, sh_expo_, gx, 1, 1, &ea, sizeof(ea), rd, has_ext_exp ? 2u : 1u, wr, 1u);
+            if (!do_launch(sh_expo_, gx, 1, 1, &ea, sizeof(ea), rd, has_ext_exp ? 2u : 1u, wr, 1u)) return false;
         }
 
         const bool use_mv_dil = mv_low_res && (dm.Format == DXGI_FORMAT_R16G16_FLOAT || dm.Format == DXGI_FORMAT_R16G16_TYPELESS);
@@ -587,8 +625,8 @@ public:
             if (!fused_color_ok) {
                 NVDX_ObjectHandle rd_c[4] = { hr_col, hr_dep, hr_mv, h_act_buf_ };
                 NVDX_ObjectHandle wr_c[2] = { h_act_buf_, use_ctap_tex_ ? tex_ctap_.h_res : nullptr };
-                api.Launch(ctx, sh_out_color_, UINT((rw_ * rh_ + 255) / 256), 1, 1, &ia, sizeof(ia),
-                           rd_c, 4u, wr_c, use_ctap_tex_ ? 2u : 1u);
+                if (!do_launch(sh_out_color_, UINT((rw_ * rh_ + 255) / 256), 1, 1, &ia, sizeof(ia),
+                               rd_c, 4u, wr_c, use_ctap_tex_ ? 2u : 1u)) return false;
                 ia.d_ctap = 0;
                 ia.s_ctap = 0;
                 ia.d_mv_dil = 0;
@@ -606,8 +644,8 @@ public:
             NVDX_ObjectHandle sh_in = use_in_hdr
                 ? ((fast_mode_ && sh_in_tiled_hdr_fast_) ? sh_in_tiled_hdr_fast_ : sh_in_tiled_hdr_)
                 : sh_in_tiled_;
-            api.Launch(ctx, sh_in, ntx, nty, 1, &ia, sizeof(ia),
-                       rd_i, 6u, wr_i, (fused_color_ok && use_ctap_tex_) ? 2u : 1u);
+            if (!do_launch(sh_in, ntx, nty, 1, &ia, sizeof(ia),
+                           rd_i, 6u, wr_i, (fused_color_ok && use_ctap_tex_) ? 2u : 1u)) return false;
         }
 
         // 2..12. Eleven Fused SM 12.0 Tensor Core Stages (e0..e4, m, d4..d0)
@@ -680,17 +718,17 @@ public:
                 sh_run = sh_stage_w2_[i];
             }
             if (d.head) {
-                api.Launch(ctx, sh_run, gx, gy, 1, &sa, sizeof(sa), sw_rd, 2u, d0_wr, 2u);
+                return do_launch(sh_run, gx, gy, 1, &sa, sizeof(sa), sw_rd, 2u, d0_wr, 2u);
             } else {
-                api.Launch(ctx, sh_run, gx, gy, 1, &sa, sizeof(sa), sw_rd, 2u, sw_wr, 1u);
+                return do_launch(sh_run, gx, gy, 1, &sa, sizeof(sa), sw_rd, 2u, sw_wr, 1u);
             }
         };
 
         if (sh_persist_mid_) {
-            launch_single_stage(0);
-            launch_single_stage(1);
-            launch_single_stage(2);
-            launch_single_stage(3);
+            if (!launch_single_stage(0)) return false;
+            if (!launch_single_stage(1)) return false;
+            if (!launch_single_stage(2)) return false;
+            if (!launch_single_stage(3)) return false;
 
             KPersistMidArgs pma{};
             pma.st[2] = fill_stage_args(4);
@@ -703,19 +741,19 @@ public:
                 pma.sync_base   = persist_sync_gen_;
                 pma.run_e2_d2   = 0;
                 persist_sync_gen_ += 2u * ncta;
-                api.Launch(ctx, sh_persist_mid_, ncta, 1, 1, &pma, sizeof(pma), pm_rd, 3u, pm_wr, 2u);
+                if (!do_launch(sh_persist_mid_, ncta, 1, 1, &pma, sizeof(pma), pm_rd, 3u, pm_wr, 2u)) return false;
             } else {
-                launch_single_stage(4);
-                launch_single_stage(5);
-                launch_single_stage(6);
+                if (!launch_single_stage(4)) return false;
+                if (!launch_single_stage(5)) return false;
+                if (!launch_single_stage(6)) return false;
             }
 
-            launch_single_stage(7);
-            launch_single_stage(8);
-            launch_single_stage(9);
-            launch_single_stage(10);
+            if (!launch_single_stage(7)) return false;
+            if (!launch_single_stage(8)) return false;
+            if (!launch_single_stage(9)) return false;
+            if (!launch_single_stage(10)) return false;
         } else {
-            for (int i = 0; i < 11; ++i) launch_single_stage(i);
+            for (int i = 0; i < 11; ++i) if (!launch_single_stage(i)) return false;
         }
 
         // 13. Output Reconstruction Stage -> Game Output UAV (or staging fallback -> CopySubresourceRegion)
@@ -790,12 +828,12 @@ public:
                     else if (!fast_mode_ && sh_out_pix_hdr_r11_) sh_out = sh_out_pix_hdr_r11_;
                 }
             }
-            api.Launch(ctx, sh_out, gx, 1, 1, &oa, sizeof(oa), rd_o, nrd_o, wr_o, nwr_o);
+            if (!do_launch(sh_out, gx, 1, 1, &oa, sizeof(oa), rd_o, nrd_o, wr_o, nwr_o)) return false;
         }
 
         if (use_fallback_out) {
             D3D11_BOX box{ 0, 0, 0, UINT(ow_), UINT(oh_), 1 };
-            ctx->CopySubresourceRegion(r_out, 0, out_bx, out_by, 0, uav_out_fallback_.Get(), 0, &box);
+            launch_ctx->CopySubresourceRegion(r_out, 0, out_bx, out_by, 0, uav_out_fallback_.Get(), 0, &box);
         }
 
         ping_ = nxt_p;
@@ -827,6 +865,10 @@ public:
         act_buf_.Reset();     h_act_buf_ = nullptr;     act_base_va_ = 0;
         sync_buf_.Reset();    h_sync_buf_ = nullptr;    sync_va_ = 0;
         weights_buf_.Reset(); h_weights_buf_ = nullptr; w_base_va_ = 0;
+        for (auto& fv : view_ring_) {
+            fv.srv_col.Reset(); fv.srv_dep.Reset(); fv.srv_mv.Reset(); fv.srv_exp.Reset(); fv.uav_out.Reset();
+        }
+        view_ring_idx_ = 0;
         smp_linear_.Reset(); smp_point_.Reset();
         smp_linear_drv_ = smp_point_drv_ = 0;
         dev_ = nullptr;
@@ -838,6 +880,11 @@ public:
     int ow() const { return ow_; }
     int oh() const { return oh_; }
     int frame_idx() const { return frame_idx_; }
+    int32_t last_launch_status() const { return last_launch_status_; }
+    bool used_imm_ctx() const { return used_imm_ctx_; }
+    bool used_fallback_out() const { return last_used_fallback_out_; }
+    uint32_t last_h_col() const { return last_h_col_; }
+    uint32_t last_s_out() const { return last_s_out_; }
 
 private:
     struct TempTex {
@@ -852,6 +899,10 @@ private:
     ID3D11Device* dev_ = nullptr;
     int rw_ = 0, rh_ = 0, max_rw_ = 0, max_rh_ = 0, ow_ = 0, oh_ = 0, W16_ = 0, H16_ = 0, Bw_ = 0, Bh_ = 0;
     int ping_ = 0, frame_idx_ = 0;
+    int32_t last_launch_status_ = 0;
+    bool used_imm_ctx_ = false;
+    bool last_used_fallback_out_ = false;
+    uint32_t last_h_col_ = 0, last_s_out_ = 0;
     uint32_t persist_sync_gen_ = 0;
     int persist_ctas_ = 24;
     bool needs_clear_ = true, first_frame_ = true, use_fp8_ = false, fast_mode_ = false, use_ctap_tex_ = false, use_fast_l_tex_ = false, apply_fp8_heuristics_ = true;
@@ -881,6 +932,13 @@ private:
     ComPtr<ID3D11Texture2D> uav_out_fallback_;
     DXGI_FORMAT fallback_fmt_ = DXGI_FORMAT_UNKNOWN;
     int fallback_w_ = 0, fallback_h_ = 0;
+
+    struct FrameViews {
+        ComPtr<ID3D11ShaderResourceView> srv_col, srv_dep, srv_mv, srv_exp;
+        ComPtr<ID3D11UnorderedAccessView> uav_out;
+    };
+    FrameViews view_ring_[16]{};
+    int view_ring_idx_ = 0;
 
     ComPtr<ID3D11SamplerState> smp_linear_, smp_point_;
     NvU32 smp_linear_drv_ = 0, smp_point_drv_ = 0;

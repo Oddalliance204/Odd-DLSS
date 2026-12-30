@@ -8,7 +8,9 @@
 #ifndef BPM_NVFP4_STAGE_MASK
 #define BPM_NVFP4_STAGE_MASK 0x1F
 #endif
+#if BPM_USE_NVFP4_MLP
 #include "nvfp4_mlp.cuh"
+#endif
 #include "kernels_swin_wpw2.cuh"
 
 #include <cuda_fp16.h>

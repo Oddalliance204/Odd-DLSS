@@ -11,6 +11,7 @@
 #include "nvapi_weights_pack.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -214,15 +215,17 @@ public:
             return false;
         }
 
-        // 3. Create SHADER_VISIBLE SRV/UAV heap (96 slots: 0..13 internal, 16..95 = 16x5 game ring) + Sampler heap
+        // 3. Create SHADER_VISIBLE SRV/UAV heap (256 slots: 0..15 internal, 16..255 persistent handle cache) + Sampler heap
         srv_inc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         smp_inc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
 
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 96;
+        hd.NumDescriptors = 256;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_heap_)))) { destroy(); return false; }
+        cache_gen_ = next_cache_gen();
+        next_cache_slot_ = 16;
 
         D3D12_DESCRIPTOR_HEAP_DESC sd{};
         sd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
@@ -273,20 +276,43 @@ public:
             va_off = cur;
             cur += align256(bytes);
         };
+        // Persistent per-frame inputs/scalars
         alloc_off(off_motion_col_, rpx * 16);
-        alloc_off(off_rf0_,      rpx * 16);
-        alloc_off(off_disp_4b_,  size_t(dw_) * dh_ * 4);
-        alloc_off(off_exp_,      8);
-        alloc_off(off_exp_sum_,  4);
-        alloc_off(off_exp_cnt_,  4);
-        alloc_off(off_bsync_,    256);
-        alloc_off(off_enc0_,     size_t(H)  * W  * 64);
-        alloc_off(off_skip1_,    size_t(H)  * W  * 64);
-        alloc_off(off_skip2_,    size_t(H2) * W2 * 96);
-        alloc_off(off_b0_,       size_t(H4) * W4 * 128);
-        alloc_off(off_b1_,       size_t(H4) * W4 * 128);
-        alloc_off(off_e2_,       size_t(H2) * W2 * 96);
-        alloc_off(off_e1_,       size_t(H)  * W  * 64);
+        alloc_off(off_exp_,        8);
+        alloc_off(off_exp_sum_,    4);
+        alloc_off(off_exp_cnt_,    4);
+        alloc_off(off_bsync_,      256);
+
+        // Non-overlapping activation lifetimes (cuts VRAM by ~45% at 1440p/4K!):
+        //   Phase 1 (Swin U-Net): enc0 (dead after enc1) aliased by e1 (live dec2..dec1),
+        //                         skip1 (live enc1..dec1), skip2 (live enc2..dec2),
+        //                         b0/b1/e2 (live b0..dec2).
+        //   Phase 2 (dec1+dec0 -> post_recon): rf0 written by dec1_dec0 (aliases skip2..e2).
+        //   Phase 3 (post_recon -> output_filter): disp_4b written by post_recon (aliases enc0..skip1).
+        const size_t swin_base = cur;
+        alloc_off(off_enc0_,  size_t(H)  * W  * 64);
+        off_e1_ = off_enc0_; // e1 only written in dec2 after enc0 is consumed by enc1
+        alloc_off(off_skip1_, size_t(H)  * W  * 64);
+        const size_t post_rf0_base = cur;
+        alloc_off(off_skip2_, size_t(H2) * W2 * 96);
+        alloc_off(off_b0_,    size_t(H4) * W4 * 128);
+        alloc_off(off_b1_,    size_t(H4) * W4 * 128);
+        alloc_off(off_e2_,    size_t(H2) * W2 * 96);
+        const size_t swin_end = cur;
+
+        off_rf0_ = post_rf0_base; // skip2..e2 are dead before dec1_dec0 writes rf0
+        const size_t rf0_end = post_rf0_base + align256(rpx * 16);
+
+        // disp_4b is written by post_recon AFTER dec1_dec0 finishes reading e1/skip1;
+        // must not overlap rf0! Place at swin_base if disp_4b fits before rf0, else after rf0.
+        const size_t disp_sz = align256(size_t(dw_) * dh_ * 4);
+        if (swin_base + disp_sz <= post_rf0_base) {
+            off_disp_4b_ = swin_base;
+            cur = std::max(swin_end, rf0_end);
+        } else {
+            off_disp_4b_ = rf0_end;
+            cur = std::max(swin_end, rf0_end + disp_sz);
+        }
 
         act_buf_.Reset();
         {
@@ -369,36 +395,77 @@ public:
 
         if (!ensure_resolution(rw, rh, ow, oh)) return false;
 
-        // Allocate descriptor slots from 16-entry ring (slots 16..95)
-        const int base = 16 + ring_idx_ * 5;
-        ring_idx_ = (ring_idx_ + 1) & 15;
+        // Zero-ref per-resource NVAPI handle cache (avoids 4x CreateSRV/UAV + 4x GetCudaTex/Surf every frame!)
+        struct CachedHandle {
+            uint64_t gen;
+            uint64_t w;
+            uint32_t h;
+            uint32_t fmt;
+            NvU32    handle;
+            uint32_t pad;
+        };
+        static const GUID kSrvCacheGuid = { 0x7A5B0D22u, 0x9E3Cu, 0x4F42u, { 0xA2, 0x8B, 0x4D, 0xC3, 0x66, 0x21, 0x5F, 0x01 } };
+        static const GUID kUavCacheGuid = { 0x7A5B0D22u, 0x9E3Cu, 0x4F42u, { 0xA2, 0x8B, 0x4D, 0xC3, 0x66, 0x21, 0x5F, 0x02 } };
 
-        auto make_srv = [&](ID3D12Resource* res, DXGI_FORMAT raw_fmt, int slot, NvU32& h_out) -> bool {
+        auto alloc_cache_slot = [&]() -> int {
+            if (next_cache_slot_ >= 256) {
+                cache_gen_ = next_cache_gen();
+                next_cache_slot_ = 16;
+            }
+            return next_cache_slot_++;
+        };
+
+        auto get_or_make_srv = [&](ID3D12Resource* res, const D3D12_RESOURCE_DESC& rdesc, NvU32& h_out) -> bool {
+            DXGI_FORMAT vfmt = to_srv_format(rdesc.Format);
+            CachedHandle ch{};
+            UINT sz = sizeof(ch);
+            if (SUCCEEDED(res->GetPrivateData(kSrvCacheGuid, &sz, &ch)) && sz == sizeof(ch) &&
+                ch.gen == cache_gen_ && ch.w == rdesc.Width && ch.h == rdesc.Height && ch.fmt == uint32_t(vfmt)) {
+                h_out = ch.handle;
+                return true;
+            }
+            int slot = alloc_cache_slot();
             D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
-            sd.Format = to_srv_format(raw_fmt);
+            sd.Format = vfmt;
             sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             sd.Texture2D.MipLevels = 1;
             dev_->CreateShaderResourceView(res, &sd, srv_cpu(slot));
-            return api.GetTex(dev_, srv_cpu(slot), smp_cpu(1), &h_out) == 0;
+            if (api.GetTex(dev_, srv_cpu(slot), smp_cpu(1), &h_out) != 0) return false;
+            ch = { cache_gen_, rdesc.Width, rdesc.Height, uint32_t(vfmt), h_out, 0u };
+            res->SetPrivateData(kSrvCacheGuid, sizeof(ch), &ch);
+            return true;
+        };
+
+        auto get_or_make_uav = [&](ID3D12Resource* res, const D3D12_RESOURCE_DESC& rdesc, DXGI_FORMAT ufmt, NvU32& s_handle) -> bool {
+            CachedHandle ch{};
+            UINT sz = sizeof(ch);
+            if (SUCCEEDED(res->GetPrivateData(kUavCacheGuid, &sz, &ch)) && sz == sizeof(ch) &&
+                ch.gen == cache_gen_ && ch.w == rdesc.Width && ch.h == rdesc.Height && ch.fmt == uint32_t(ufmt)) {
+                s_handle = ch.handle;
+                return true;
+            }
+            int slot = alloc_cache_slot();
+            D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format = ufmt;
+            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            dev_->CreateUnorderedAccessView(res, nullptr, &ud, srv_cpu(slot));
+            if (api.GetSurf(dev_, srv_cpu(slot), &s_handle) != 0) return false;
+            ch = { cache_gen_, rdesc.Width, rdesc.Height, uint32_t(ufmt), s_handle, 0u };
+            res->SetPrivateData(kUavCacheGuid, sizeof(ch), &ch);
+            return true;
         };
 
         NvU32 h_col = 0, h_dep = 0, h_mv = 0, h_exp = 0, s_out = 0;
-        if (!make_srv(r_col, dc.Format, base + 0, h_col)) return false;
-        if (!make_srv(r_dep, dd.Format, base + 1, h_dep)) return false;
-        if (!make_srv(r_mv,  dm.Format, base + 2, h_mv))  return false;
+        if (!get_or_make_srv(r_col, dc, h_col)) return false;
+        if (!get_or_make_srv(r_dep, dd, h_dep)) return false;
+        if (!get_or_make_srv(r_mv,  dm, h_mv))  return false;
         bool has_ext_exp = (!auto_exposure && r_exp != nullptr);
         if (has_ext_exp) {
             D3D12_RESOURCE_DESC de = r_exp->GetDesc();
-            if (!make_srv(r_exp, de.Format, base + 3, h_exp)) has_ext_exp = false;
+            if (!get_or_make_srv(r_exp, de, h_exp)) has_ext_exp = false;
         }
-        {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
-            ud.Format = out_uav_fmt;
-            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            dev_->CreateUnorderedAccessView(r_out, nullptr, &ud, srv_cpu(base + 4));
-            if (api.GetSurf(dev_, srv_cpu(base + 4), &s_out) != 0) return false;
-        }
+        if (!get_or_make_uav(r_out, dout, out_uav_fmt, s_out)) return false;
 
         const int cur_p = ping_;
         const int nxt_p = ping_ ^ 1;
@@ -417,6 +484,26 @@ public:
             ub.UAV.pResource = r;
             cmd->ResourceBarrier(1, &ub);
         };
+        last_launch_status_ = 0;
+        last_launch_stage_ = "ok";
+        auto launch_ok = [&](NVDX_ObjectHandle sh, UINT gx, UINT gy, UINT gz, const void* p, UINT sz, const char* stg) -> bool {
+            auto st = api.Launch(cmd, sh, gx, gy, gz, p, sz);
+            if (st != 0) {
+                last_launch_status_ = int(st);
+                last_launch_stage_ = stg;
+                return false;
+            }
+            return true;
+        };
+
+        if (!weights_uploaded_ && weights_upload_buf_) {
+            cmd->CopyBufferRegion(weights_buf_.Get(), 0, weights_upload_buf_.Get(), 0, weights_blob_sz_);
+            D3D12_RESOURCE_BARRIER wb = trans(weights_buf_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            cmd->ResourceBarrier(1, &wb);
+            weights_uploaded_ = true;
+        } else if (weights_uploaded_ && weights_upload_buf_ && frame_idx_ >= 4) {
+            weights_upload_buf_.Reset();
+        }
 
         if (needs_clear_) {
             CubinClearTemporalArgs ca{};
@@ -434,7 +521,7 @@ public:
             ca.s_latent1 = s_latent_[1];
             ca.dw = dw_; ca.dh = dh_; ca.rw = rw_; ca.rh = rh_;
             int mw = std::max(dw_, rw_), mh = std::max(dh_, rh_);
-            api.Launch(cmd, sh_clear_, UINT((mw + 15) / 16), UINT((mh + 15) / 16), 1, &ca, sizeof(ca));
+            if (!launch_ok(sh_clear_, UINT((mw + 15) / 16), UINT((mh + 15) / 16), 1, &ca, sizeof(ca), "bpm_clear")) return false;
 
             D3D12_RESOURCE_BARRIER b[5]{};
             b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[0].UAV.pResource = nullptr;
@@ -481,7 +568,7 @@ public:
             ea.inv_pre_exp = inv_pre_exp;
             ea.alpha       = 0.18f;
             ea.reset       = reset ? 1 : 0;
-            api.Launch(cmd, decode_srgb ? sh_exp_fused_sdr_ : sh_exp_fused_hdr_, 16, 1, 1, &ea, sizeof(ea));
+            if (!launch_ok(decode_srgb ? sh_exp_fused_sdr_ : sh_exp_fused_hdr_, 16, 1, 1, &ea, sizeof(ea), "bpm_exp_fused")) return false;
             uav_bar(act_buf_.Get());
         } else {
             CubinExpFinishArgs fa{};
@@ -493,7 +580,7 @@ public:
             fa.rw = rw_; fa.rh = rh_;
             fa.alpha = 0.18f; fa.exp_scale = exp_scale;
             fa.reset = reset ? 1 : 0;
-            api.Launch(cmd, sh_exp_finish_, 1, 1, 1, &fa, sizeof(fa));
+            if (!launch_ok(sh_exp_finish_, 1, 1, 1, &fa, sizeof(fa), "bpm_exp_finish")) return false;
             uav_bar(act_buf_.Get());
         }
         mark_ts(1);
@@ -527,7 +614,7 @@ public:
             ea.reset = reset ? 1 : 0; ea.frame = frame_idx_ & 7;
             ea.depth_inverted = depth_inverted ? 1 : 0; ea.decode_srgb = decode_srgb;
             UINT ntx = UINT((W + 3) / 4), nty = UINT((H + 3) / 4);
-            api.Launch(cmd, decode_srgb ? sh_enc0_sdr_ : sh_enc0_hdr_, UINT((ntx * nty + 3u) / 4u), 1, 1, &ea, sizeof(ea));
+            if (!launch_ok(decode_srgb ? sh_enc0_sdr_ : sh_enc0_hdr_, UINT((ntx * nty + 3u) / 4u), 1, 1, &ea, sizeof(ea), "bpm_enc0")) return false;
             D3D12_RESOURCE_BARRIER eb[2]{};
             eb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; eb[0].UAV.pResource = act_buf_.Get();
             eb[1] = trans(tex_reduced_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -553,7 +640,7 @@ public:
             fill_swin(sa, swin_[0]);
             sa.Wqk_u4 = wva(swin_[0].Wqk_u4); sa.Wv_u4 = wva(swin_[0].Wv_u4); sa.Wp_u4 = wva(swin_[0].Wp_u4);
             sa.W1_u4  = wva(swin_[0].W1_u4);  sa.W2_u4 = wva(swin_[0].W2_u4);
-            api.Launch(cmd, sh_swin_c64_, UINT((sa.nwx * sa.nwy + 1) / 2), 1, 1, &sa, sizeof(sa));
+            if (!launch_ok(sh_swin_c64_, UINT((sa.nwx * sa.nwy + 1) / 2), 1, 1, &sa, sizeof(sa), "bpm_enc1")) return false;
             uav_bar(act_buf_.Get());
             mark_ts(3);
             mark_ts(4); // merge1 fused into enc2
@@ -567,7 +654,7 @@ public:
             fill_swin(ma, swin_[1]);
             ma.Wqk_u4 = wva(swin_[1].Wqk_u4); ma.Wv_u4 = wva(swin_[1].Wv_u4); ma.Wp_u4 = wva(swin_[1].Wp_u4);
             ma.W1_u4  = wva(swin_[1].W1_u4);  ma.W2_u4 = wva(swin_[1].W2_u4);
-            api.Launch(cmd, sh_merge1_enc2_u4_, UINT((ma.nwx * ma.nwy + 1) / 2), 1, 1, &ma, sizeof(ma));
+            if (!launch_ok(sh_merge1_enc2_u4_, UINT((ma.nwx * ma.nwy + 1) / 2), 1, 1, &ma, sizeof(ma), "bpm_enc2")) return false;
             uav_bar(act_buf_.Get());
             mark_ts(5);
         }
@@ -586,9 +673,9 @@ public:
             ma.W1_u4  = wva(swin_[2].W1_u4);  ma.W2_u4 = wva(swin_[2].W2_u4);
             const int b0_wins = ma.nwx * ma.nwy;
             if (b0_wins <= 512) {
-                api.Launch(cmd, sh_merge2_b0_wpw1_u4_, UINT(b0_wins), 1, 1, &ma, sizeof(ma));
+                if (!launch_ok(sh_merge2_b0_wpw1_u4_, UINT(b0_wins), 1, 1, &ma, sizeof(ma), "bpm_b0_wpw1")) return false;
             } else {
-                api.Launch(cmd, sh_merge2_b0_u4_, UINT((b0_wins + 1) / 2), 1, 1, &ma, sizeof(ma));
+                if (!launch_ok(sh_merge2_b0_u4_, UINT((b0_wins + 1) / 2), 1, 1, &ma, sizeof(ma), "bpm_b0")) return false;
             }
             uav_bar(act_buf_.Get());
             mark_ts(7);
@@ -612,9 +699,9 @@ public:
             ba.W2_u4  = wva(swin_[2 + i].W2_u4);
             const int bi_wins = ba.nwx * ba.nwy;
             if (bi_wins <= 512) {
-                api.Launch(cmd, sh_swin_c128_wpw1_u4_, UINT(bi_wins), 1, 1, &ba, sizeof(ba));
+                if (!launch_ok(sh_swin_c128_wpw1_u4_, UINT(bi_wins), 1, 1, &ba, sizeof(ba), "bpm_b1_b4_wpw1")) return false;
             } else {
-                api.Launch(cmd, sh_swin_c128_u4_, UINT((bi_wins + 1) / 2), 1, 1, &ba, sizeof(ba));
+                if (!launch_ok(sh_swin_c128_u4_, UINT((bi_wins + 1) / 2), 1, 1, &ba, sizeof(ba), "bpm_b1_b4")) return false;
             }
             uav_bar(act_buf_.Get());
             mark_ts(UINT(7 + i));
@@ -633,9 +720,9 @@ public:
             ea.We     = wva(swin_[8].We);     ea.be_h2 = wva(swin_[8].be_h2);
             const int b5_wins = ea.nwx * ea.nwy;
             if (b5_wins <= 512) {
-                api.Launch(cmd, sh_exp_128_96_wpw1_u4_, UINT(b5_wins), 1, 1, &ea, sizeof(ea));
+                if (!launch_ok(sh_exp_128_96_wpw1_u4_, UINT(b5_wins), 1, 1, &ea, sizeof(ea), "bpm_b5_wpw1")) return false;
             } else {
-                api.Launch(cmd, sh_exp_128_96_u4_, UINT((b5_wins + 1) / 2), 1, 1, &ea, sizeof(ea));
+                if (!launch_ok(sh_exp_128_96_u4_, UINT((b5_wins + 1) / 2), 1, 1, &ea, sizeof(ea), "bpm_b5")) return false;
             }
             uav_bar(act_buf_.Get());
             mark_ts(12);
@@ -652,7 +739,7 @@ public:
             ea.Wqk_u4 = wva(swin_[8].Wqk_u4); ea.Wv_u4 = wva(swin_[8].Wv_u4); ea.Wp_u4 = wva(swin_[8].Wp_u4);
             ea.W1_u4  = wva(swin_[8].W1_u4);  ea.W2_u4 = wva(swin_[8].W2_u4);
             ea.We     = wva(swin_[9].We);     ea.be_h2 = wva(swin_[9].be_h2);
-            api.Launch(cmd, sh_exp_96_64_u4_, UINT((ea.nwx * ea.nwy + 1) / 2), 1, 1, &ea, sizeof(ea));
+            if (!launch_ok(sh_exp_96_64_u4_, UINT((ea.nwx * ea.nwy + 1) / 2), 1, 1, &ea, sizeof(ea), "bpm_dec2")) return false;
             uav_bar(act_buf_.Get());
             mark_ts(13);
         }
@@ -678,7 +765,7 @@ public:
             da.jx = jx; da.jy = jy; da.jpx = jpx; da.jpy = jpy;
             da.inv_pre_exp = inv_pre_exp;
             da.reset = reset ? 1 : 0; da.decode_srgb = decode_srgb;
-            api.Launch(cmd, decode_srgb ? sh_dec1_dec0_sdr_ : sh_dec1_dec0_hdr_, UINT((da.nwx * da.nwy + 1) / 2), 1, 1, &da, sizeof(da));
+            if (!launch_ok(decode_srgb ? sh_dec1_dec0_sdr_ : sh_dec1_dec0_hdr_, UINT((da.nwx * da.nwy + 1) / 2), 1, 1, &da, sizeof(da), "bpm_dec1_dec0")) return false;
             uav_bar(act_buf_.Get());
             mark_ts(14);
         }
@@ -699,7 +786,7 @@ public:
             pa.jx = jx; pa.jy = jy; pa.s_param = post_s_; pa.inv_pre_exp = inv_pre_exp;
             pa.reset = reset ? 1 : 0; pa.decode_srgb = decode_srgb;
             NVDX_ObjectHandle sh_pr = decode_srgb ? sh_post_recon_sdr_ : sh_post_recon_hdr_;
-            api.Launch(cmd, sh_pr, UINT((dw_ + 31) / 32), UINT((dh_ + 15) / 16), 1, &pa, sizeof(pa));
+            if (!launch_ok(sh_pr, UINT((dw_ + 31) / 32), UINT((dh_ + 15) / 16), 1, &pa, sizeof(pa), "bpm_post_recon")) return false;
             D3D12_RESOURCE_BARRIER pb[2]{};
             pb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; pb[0].UAV.pResource = act_buf_.Get();
             pb[1] = trans(tex_hist_[nxt_p].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -724,20 +811,20 @@ public:
                 if (out_fmt_kind == 0) sh_out = sh_output_filter_hdr_f16_;
                 else if (out_fmt_kind == 1) sh_out = sh_output_filter_hdr_r11_;
             }
-            api.Launch(cmd, sh_out, UINT((ow_ + 31) / 32), UINT((oh_ + 15) / 16), 1, &oa, sizeof(oa));
+            if (!launch_ok(sh_out, UINT((ow_ + 31) / 32), UINT((oh_ + 15) / 16), 1, &oa, sizeof(oa), "bpm_output_filter")) return false;
         }
 
-        // Swap temporal texture states for next frame (single batched barrier)
+        // Swap temporal texture states for next frame (single batched barrier, including r_out UAV barrier)
         {
-            D3D12_RESOURCE_BARRIER sb[6] = {
-                trans(tex_reduced_.Get(),       D3D12_RESOURCE_STATE_UNORDERED_ACCESS,          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                trans(tex_hist_[cur_p].Get(),   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                trans(tex_mhist_[cur_p].Get(),  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                trans(tex_latent_[cur_p].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                trans(tex_mhist_[nxt_p].Get(),  D3D12_RESOURCE_STATE_UNORDERED_ACCESS,          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                trans(tex_latent_[nxt_p].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            };
-            cmd->ResourceBarrier(6, sb);
+            D3D12_RESOURCE_BARRIER sb[7]{};
+            sb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; sb[0].UAV.pResource = r_out;
+            sb[1] = trans(tex_reduced_.Get(),       D3D12_RESOURCE_STATE_UNORDERED_ACCESS,          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            sb[2] = trans(tex_hist_[cur_p].Get(),   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            sb[3] = trans(tex_mhist_[cur_p].Get(),  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            sb[4] = trans(tex_latent_[cur_p].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            sb[5] = trans(tex_mhist_[nxt_p].Get(),  D3D12_RESOURCE_STATE_UNORDERED_ACCESS,          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            sb[6] = trans(tex_latent_[nxt_p].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            cmd->ResourceBarrier(7, sb);
             mark_ts(16);
         }
 
@@ -769,6 +856,9 @@ public:
         tex_latent_[0].Reset(); tex_latent_[1].Reset();
         act_buf_.Reset();
         weights_buf_.Reset();
+        weights_upload_buf_.Reset();
+        weights_blob_sz_ = 0;
+        weights_uploaded_ = false;
         srv_heap_.Reset();
         smp_heap_.Reset();
         dev_ = nullptr;
@@ -790,9 +880,20 @@ private:
 
     ID3D12Device* dev_ = nullptr;
     int rw_ = 0, rh_ = 0, fw_ = 0, fh_ = 0, ow_ = 0, oh_ = 0, dw_ = 0, dh_ = 0;
-    int ping_ = 0, frame_idx_ = 0, ring_idx_ = 0, num_sms_ = 0;
+    int ping_ = 0, frame_idx_ = 0, next_cache_slot_ = 16, num_sms_ = 0;
+    uint64_t cache_gen_ = 0;
+    static uint64_t next_cache_gen() {
+        static std::atomic<uint64_t> s_gen{1};
+        return s_gen.fetch_add(1, std::memory_order_relaxed);
+    }
+    int last_launch_status_ = 0;
+    const char* last_launch_stage_ = "ok";
     uint32_t persist_sense_ = 0u;
     bool needs_clear_ = true;
+public:
+    int last_launch_status() const { return last_launch_status_; }
+    const char* last_launch_stage() const { return last_launch_stage_; }
+private:
     float prev_jx_ = 0.0f, prev_jy_ = 0.0f;
 
     float sigma1_ = 1.0f, sigma2_ = 1.0f, post_s_ = 0.5f;
@@ -808,7 +909,9 @@ private:
     NVDX_ObjectHandle sh_output_filter_hdr_f16_ = nullptr, sh_output_filter_hdr_r11_ = nullptr, sh_output_filter_gen_ = nullptr;
 
     // Weight buffer & offsets
-    ComPtr<ID3D12Resource> weights_buf_;
+    ComPtr<ID3D12Resource> weights_buf_, weights_upload_buf_;
+    size_t weights_blob_sz_ = 0;
+    bool weights_uploaded_ = false;
     uint64_t w_base_va_ = 0;
     uint64_t w_enc0_W_ = 0, w_enc0_b_h2_ = 0, w_enc0_T_ = 0;
     uint64_t w_dec0_W_ = 0, w_dec0_b_h2_ = 0, w_dec0_tab_ = 0;
@@ -869,45 +972,17 @@ private:
         }
         w_base_va_ = weights_buf_->GetGPUVirtualAddress();
 
-        ComPtr<ID3D12Resource> up;
+        weights_upload_buf_.Reset();
         if (FAILED(dev_->CreateCommittedResource(&hp_up, D3D12_HEAP_FLAG_NONE, &rd,
-                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&up)))) {
+                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&weights_upload_buf_)))) {
             return false;
         }
         void* p_up = nullptr;
-        if (FAILED(up->Map(0, nullptr, &p_up))) return false;
+        if (FAILED(weights_upload_buf_->Map(0, nullptr, &p_up))) return false;
         std::memcpy(p_up, blob.data(), blob_sz);
-        up->Unmap(0, nullptr);
-
-        D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        ComPtr<ID3D12CommandQueue> q;
-        ComPtr<ID3D12CommandAllocator> ca;
-        ComPtr<ID3D12GraphicsCommandList> cl;
-        ComPtr<ID3D12Fence> f;
-        if (FAILED(dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) ||
-            FAILED(dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca))) ||
-            FAILED(dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca.Get(), nullptr, IID_PPV_ARGS(&cl))) ||
-            FAILED(dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)))) {
-            return false;
-        }
-        cl->CopyBufferRegion(weights_buf_.Get(), 0, up.Get(), 0, blob_sz);
-        D3D12_RESOURCE_BARRIER rb{};
-        rb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        rb.Transition.pResource = weights_buf_.Get();
-        rb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        rb.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        rb.Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        cl->ResourceBarrier(1, &rb);
-        cl->Close();
-        ID3D12CommandList* cls[1] = { cl.Get() };
-        q->ExecuteCommandLists(1, cls);
-        q->Signal(f.Get(), 1);
-        if (f->GetCompletedValue() < 1) {
-            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            f->SetEventOnCompletion(1, ev);
-            WaitForSingleObject(ev, 5000);
-            CloseHandle(ev);
-        }
+        weights_upload_buf_->Unmap(0, nullptr);
+        weights_blob_sz_ = blob_sz;
+        weights_uploaded_ = false;
         return true;
     }
 };
