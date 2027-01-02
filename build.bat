@@ -170,7 +170,7 @@ ptxas -O3 -arch=%CUDA_ARCH% -v build\preset_l_%TAG%.ptx -o build\preset_l_%TAG%.
 if errorlevel 1 exit /b 1
 
 echo === Compile Preset L Fast (Turbo) %CUDA_ARCH% CUBIN ===
-nvcc -ptx -O3 -std=c++20 -arch=%CUDA_ARCH% --use_fast_math -DBPL_POST_SPLAT_MODE=2 -DBPL_POST_1TAP=1 -DBPL_POST_SKIP_H2=1 -DBPL_SKIP_DISP4B=1 -DBPL_OUT_TEX_MODE=1 -diag-suppress 68,177 -I src\preset_l src\preset_l\cubin_kernels_l.cu -o build\preset_l_%TAG%_fast.ptx
+nvcc -ptx -O3 -std=c++20 -arch=%CUDA_ARCH% --use_fast_math -DBPL_POST_SPLAT_MODE=2 -DBPL_POST_1TAP=1 -DBPL_POST_SKIP_H2=1 -DBPL_SKIP_DISP4B=0 -DBPL_OUT_TEX_MODE=0 -diag-suppress 68,177 -I src\preset_l src\preset_l\cubin_kernels_l.cu -o build\preset_l_%TAG%_fast.ptx
 if errorlevel 1 exit /b 1
 powershell -NoProfile -Command "(Get-Content 'build\preset_l_%TAG%_fast.ptx' -Raw) -replace '\.target %CUDA_ARCH%\b', '.target %CUDA_ARCH%, texmode_independent' | Set-Content 'build\preset_l_%TAG%_fast.ptx' -NoNewline"
 if errorlevel 1 exit /b 1

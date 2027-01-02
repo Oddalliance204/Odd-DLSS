@@ -62,7 +62,7 @@ OptiScaler `v0.9.5` does not include the `custom\` loader or Plugin SDK sidebar.
 | **`Exact M`** | DLSS 4.5 Preset M — v1.6.1 Exact (Pure-FP8) | Stock Preset M | `52.94 dB` / `0` | **1.20× – 1.22×** (`1.84–1.88 ms`) | — | `69–72 dB` |
 | **`Fast M`** | DLSS 4.5 Preset M — v1.6.1 Fast (Pure-FP8) | Stock Preset M | `48.46 dB` / `3` | **1.34× – 1.38×** (`1.54 ms`) | — | `68–71 dB` |
 | **`Exact L`** | DLSS 4.5 Preset L — Exact `4×4`+Cat5+`5×5` (Pure-FP8) | Stock Preset L | **`53.57 dB`** / `0` | **1.11× – 1.14×** (`2.66–2.74 ms`) | **1.16× – 1.34×** (`4.03–4.14 ms`, **`60.82 dB`** / `0` out) | **999.00 dB** (bit-exact) |
-| **`Fast L`** | DLSS 4.5 Preset L — Turbo `2×2`+1tap−H2+TEX (Pure-FP8) | Stock Preset L | `47.49 dB` / `0` | **1.26× – 1.27×** (`2.39–2.42 ms`) | **1.62× – 2.13×** (`2.92–2.96 ms`, **`59.77 dB`** / `0` out) | **999.00 dB** (bit-exact) |
+| **`Fast L`** | DLSS 4.5 Preset L — Turbo `2×2`+1tap−H2+`5×5` (Pure-FP8) | Stock Preset L | **`49.39 dB`** / `0` | **1.24×** | **1.45×** (**`60.86 dB`** / `0` out) | **999.00 dB** (bit-exact) |
 | **`Follow OptiScaler Preset`** | Maps OptiScaler's Render Preset dropdown | Stock K / M / L | — | — | `A`=`K (FP8)`, `N`=`Exact M`, `O`=`Fast M`, `L`/`B`=`Exact L`, `C`=`Fast L` | — |
 
 ---
