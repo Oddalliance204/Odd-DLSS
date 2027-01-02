@@ -18,3 +18,5 @@ third_party/
 *.bpk
 *.bpm
 *.wgcm
+*.bpl
+bin/

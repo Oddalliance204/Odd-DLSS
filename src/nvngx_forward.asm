@@ -119,25 +119,25 @@ FWD_STUB NVSDK_NGX_OTA_UPDATES_Update, 52
 FWD_STUB NVSDK_NGX_UpdateFeature, 53
 
 FWD_STUB NVSDK_NGX_VULKAN_AllocateParameters, 54
-FWD_STUB NVSDK_NGX_VULKAN_CreateFeature, 55
-FWD_STUB NVSDK_NGX_VULKAN_CreateFeature1, 56
+; 55 = VULKAN_CreateFeature (intercepted)
+; 56 = VULKAN_CreateFeature1 (intercepted)
 FWD_STUB NVSDK_NGX_VULKAN_DestroyParameters, 57
-FWD_STUB NVSDK_NGX_VULKAN_EvaluateFeature, 58
-FWD_STUB NVSDK_NGX_VULKAN_GetCapabilityParameters, 59
-FWD_STUB NVSDK_NGX_VULKAN_GetDeviceCapabilityParameters, 60
-FWD_STUB NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements, 61
+; 58 = VULKAN_EvaluateFeature (intercepted)
+; 59 = VULKAN_GetCapabilityParameters (intercepted)
+; 60 = VULKAN_GetDeviceCapabilityParameters (intercepted)
+; 61 = VULKAN_GetFeatureDeviceExtensionRequirements (intercepted)
 FWD_STUB NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements, 62
-FWD_STUB NVSDK_NGX_VULKAN_GetFeatureRequirements, 63
-FWD_STUB NVSDK_NGX_VULKAN_GetParameters, 64
+; 63 = VULKAN_GetFeatureRequirements (intercepted)
+; 64 = VULKAN_GetParameters (intercepted)
 FWD_STUB NVSDK_NGX_VULKAN_GetScratchBufferSize, 65
-FWD_STUB NVSDK_NGX_VULKAN_Init, 66
-FWD_STUB NVSDK_NGX_VULKAN_Init_Ext, 67
-FWD_STUB NVSDK_NGX_VULKAN_Init_Ext2, 68
-FWD_STUB NVSDK_NGX_VULKAN_Init_ProjectID, 69
-FWD_STUB NVSDK_NGX_VULKAN_Init_ProjectID_Ext, 70
-FWD_STUB NVSDK_NGX_VULKAN_ReleaseFeature, 71
+; 66 = VULKAN_Init (intercepted)
+; 67 = VULKAN_Init_Ext (intercepted)
+; 68 = VULKAN_Init_Ext2 (intercepted)
+; 69 = VULKAN_Init_ProjectID (intercepted)
+; 70 = VULKAN_Init_ProjectID_Ext (intercepted)
+; 71 = VULKAN_ReleaseFeature (intercepted)
 FWD_STUB NVSDK_NGX_VULKAN_RequiredExtensions, 72
-FWD_STUB NVSDK_NGX_VULKAN_Shutdown, 73
-FWD_STUB NVSDK_NGX_VULKAN_Shutdown1, 74
+; 73 = VULKAN_Shutdown (intercepted)
+; 74 = VULKAN_Shutdown1 (intercepted)
 
 END

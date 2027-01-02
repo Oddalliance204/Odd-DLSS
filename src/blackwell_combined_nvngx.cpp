@@ -1,5 +1,5 @@
 // =============================================================================
-// Blackwell SM 12.0 Combined NGX Core Proxy DLL (Odd DLSS — nvngx.dll)
+// Blackwell SM 12.0 Combined NGX Core Proxy DLL (Odd DLSS ??? nvngx.dll)
 //   - Preset A ( 1): Blackwell SM 12.0 Turbo DLSS 4      Preset K (FP8 Mode 16)
 //   - Preset N (14): Blackwell SM 12.0 Optimized DLSS 4.5 Preset M v1.6.1 Exact (Pure-FP8)
 //   - Preset O (15): Blackwell SM 12.0 Optimized DLSS 4.5 Preset M v1.6.1 Fast  (Pure-FP8)
@@ -26,13 +26,19 @@
 #include <nvsdk_ngx_params.h>
 
 #include "nvngx_assets.h"
+#include "optiscaler_plugin.h"
 #include "nvapi_k_pipeline.h"
 #include "nvapi_d3d11_k_pipeline.h"
+#include "vk_k_pipeline.h"
 #include "preset_m/nvapi_cubin_pipeline.h"
 #include "preset_m/nvapi_d3d11_cubin_pipeline.h"
+#include "preset_m/vk_cubin_pipeline.h"
+#include "preset_l/nvapi_cubin_pipeline_l.h"
+#include "preset_l/nvapi_d3d11_cubin_pipeline_l.h"
 
 namespace bpk { bool extract_preset_k_from_dll(const std::string& dll_path, const std::string& out_path, std::string* err = nullptr); }
 namespace bpm { bool extract_preset_m_from_dll(const std::string& dll_path, const std::string& out_path, std::string* err = nullptr); }
+namespace bpl { bool extract_preset_l_from_dll(const std::string& dll_path, const std::string& out_path, std::string* err = nullptr); }
 
 #include <algorithm>
 #include <atomic>
@@ -142,11 +148,14 @@ void* bpk_resolve_real_export(int idx);
 // =============================================================================
 namespace {
 
-static constexpr unsigned int kPresetAEnum = 1u;  // Preset A -> Turbo Preset K FP8 Fast (Option B)
+static constexpr unsigned int kPresetAEnum = 1u;  // Preset A -> K (FP8)
+static constexpr unsigned int kPresetBEnum = 2u;  // Preset B -> Exact L
+static constexpr unsigned int kPresetCEnum = 3u;  // Preset C -> Fast L (Turbo)
 static constexpr unsigned int kPresetKEnum = 11u; // NVSDK_NGX_DLSS_Hint_Render_Preset_K
+static constexpr unsigned int kPresetLEnum = 12u; // NVSDK_NGX_DLSS_Hint_Render_Preset_L
 static constexpr unsigned int kPresetMEnum = 13u; // NVSDK_NGX_DLSS_Hint_Render_Preset_M
-static constexpr unsigned int kPresetNEnum = 14u; // Preset N -> Optimized Preset M
-static constexpr unsigned int kPresetOEnum = 15u; // Preset O -> Optimized Preset K FP8
+static constexpr unsigned int kPresetNEnum = 14u; // Preset N -> Exact M
+static constexpr unsigned int kPresetOEnum = 15u; // Preset O -> Fast M
 
 HMODULE g_self_module = nullptr;
 std::wstring g_self_path;
@@ -168,12 +177,52 @@ std::vector<std::wstring> g_ngx_search_dirs;
 ID3D12Device* g_d3d12_device = nullptr;
 ID3D11Device* g_d3d11_device = nullptr;
 
+struct VkDeviceContext {
+    VkInstance                inst = VK_NULL_HANDLE;
+    VkPhysicalDevice          pd   = VK_NULL_HANDLE;
+    VkDevice                  dev  = VK_NULL_HANDLE;
+    PFN_vkGetInstanceProcAddr gipa = nullptr;
+    PFN_vkGetDeviceProcAddr   gdpa = nullptr;
+};
+std::mutex g_vk_ctx_mtx;
+std::unordered_map<VkDevice, VkDeviceContext> g_vk_devices;
+VkDevice g_last_vk_device = VK_NULL_HANDLE;
+
+static void record_vk_device_context(VkInstance inst, VkPhysicalDevice pd, VkDevice dev,
+                                     PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa) {
+    if (!dev) return;
+    std::lock_guard<std::mutex> lk(g_vk_ctx_mtx);
+    auto& ctx = g_vk_devices[dev];
+    if (inst) ctx.inst = inst;
+    if (pd)   ctx.pd   = pd;
+    ctx.dev = dev;
+    if (gipa) ctx.gipa = gipa;
+    if (gdpa) ctx.gdpa = gdpa;
+    g_last_vk_device = dev;
+}
+
+static bool lookup_vk_device_context(VkDevice dev, VkDeviceContext& out) {
+    std::lock_guard<std::mutex> lk(g_vk_ctx_mtx);
+    VkDevice key = dev ? dev : g_last_vk_device;
+    if (key) {
+        auto it = g_vk_devices.find(key);
+        if (it != g_vk_devices.end()) { out = it->second; return true; }
+    }
+    if (!g_vk_devices.empty()) {
+        out = g_vk_devices.begin()->second;
+        return true;
+    }
+    return false;
+}
+
 enum class EngineMode : int {
     Off           = 0,
-    PresetM_Exact = 1, // Blackwell SM 12.0 Optimized Preset M (v1.3 Exact)
-    PresetM_Fast  = 2, // Blackwell SM 12.0 Optimized Preset M (v1.3a Fast)
-    PresetK_FP8   = 3, // Blackwell SM 12.0 Optimized Preset K FP8 + QAT (Option A)
-    PresetK_Fast  = 4, // Blackwell SM 12.0 Turbo Preset K FP8 + QAT (Option B)
+    PresetM_Exact = 1, // DLSS 4.5 Preset M v1.6.1 Exact (Pure-FP8)
+    PresetM_Fast  = 2, // DLSS 4.5 Preset M v1.6.1 Fast  (Pure-FP8)
+    PresetK_FP8   = 3, // DLSS 4   Preset K FP8 + QAT
+    PresetK_Fast  = 4, // DLSS 4   Preset K FP8 Turbo (Mode 16)
+    PresetL_Exact = 5, // DLSS 4.5 Preset L Exact (4x4+Cat5+5x5 Pure-FP8)
+    PresetL_Fast  = 6, // DLSS 4.5 Preset L Fast  (Turbo 2x2+1tap-H2+TEX Pure-FP8)
 };
 
 enum class TriggerMode : int {
@@ -206,18 +255,22 @@ static const char* gpu_arch_name(GpuArch arch) {
 static const char* engine_mode_name(EngineMode m, GpuArch arch = GpuArch::Unknown) {
     if (arch == GpuArch::SM89) {
         switch (m) {
-            case EngineMode::PresetM_Exact: return "Preset M v1.6.1 Exact (SM89 Pure-FP8)";
-            case EngineMode::PresetM_Fast:  return "Preset M v1.6.1 Fast (SM89 Pure-FP8)";
-            case EngineMode::PresetK_FP8:   return "Preset K FP8+QAT (SM89)";
-            case EngineMode::PresetK_Fast:  return "Preset K FP8+QAT Turbo (SM89)";
+            case EngineMode::PresetM_Exact: return "Exact M (SM89 Pure-FP8)";
+            case EngineMode::PresetM_Fast:  return "Fast M (SM89 Pure-FP8)";
+            case EngineMode::PresetK_FP8:   return "K (FP8 QAT SM89)";
+            case EngineMode::PresetK_Fast:  return "K (FP8 Turbo SM89)";
+            case EngineMode::PresetL_Exact: return "Exact L (SM89 Pure-FP8)";
+            case EngineMode::PresetL_Fast:  return "Fast L (SM89 Turbo Pure-FP8)";
             default:                        return "off";
         }
     }
     switch (m) {
-        case EngineMode::PresetM_Exact: return "Preset M v1.6.1 Exact (SM120 Pure-FP8)";
-        case EngineMode::PresetM_Fast:  return "Preset M v1.6.1 Fast (SM120 Pure-FP8)";
-        case EngineMode::PresetK_FP8:   return "Preset K FP8+QAT (SM120)";
-        case EngineMode::PresetK_Fast:  return "Preset K FP8+QAT Turbo (SM120)";
+        case EngineMode::PresetM_Exact: return "Exact M (SM120 Pure-FP8)";
+        case EngineMode::PresetM_Fast:  return "Fast M (SM120 Pure-FP8)";
+        case EngineMode::PresetK_FP8:   return "K (FP8 QAT SM120)";
+        case EngineMode::PresetK_Fast:  return "K (FP8 Turbo SM120)";
+        case EngineMode::PresetL_Exact: return "Exact L (SM120 Pure-FP8)";
+        case EngineMode::PresetL_Fast:  return "Fast L (SM120 Turbo Pure-FP8)";
         default:                        return "off";
     }
 }
@@ -226,10 +279,16 @@ static bool engine_is_preset_m(EngineMode m) {
     return m == EngineMode::PresetM_Exact || m == EngineMode::PresetM_Fast;
 }
 
+static bool engine_is_preset_l(EngineMode m) {
+    return m == EngineMode::PresetL_Exact || m == EngineMode::PresetL_Fast;
+}
+
 static EngineMode parse_engine_mode(const wchar_t* s, EngineMode def_val) {
     if (!s || !s[0]) return def_val;
-    if (_wcsicmp(s, L"m_exact") == 0 || _wcsicmp(s, L"m") == 0 || _wcsicmp(s, L"exact") == 0) return EngineMode::PresetM_Exact;
-    if (_wcsicmp(s, L"m_fast") == 0  || _wcsicmp(s, L"fast") == 0) return EngineMode::PresetM_Fast;
+    if (_wcsicmp(s, L"m_exact") == 0 || _wcsicmp(s, L"m") == 0 || _wcsicmp(s, L"exact") == 0 || _wcsicmp(s, L"exact_m") == 0) return EngineMode::PresetM_Exact;
+    if (_wcsicmp(s, L"m_fast") == 0  || _wcsicmp(s, L"fast") == 0 || _wcsicmp(s, L"fast_m") == 0) return EngineMode::PresetM_Fast;
+    if (_wcsicmp(s, L"l_exact") == 0 || _wcsicmp(s, L"l") == 0 || _wcsicmp(s, L"exact_l") == 0) return EngineMode::PresetL_Exact;
+    if (_wcsicmp(s, L"l_fast") == 0  || _wcsicmp(s, L"l_turbo") == 0 || _wcsicmp(s, L"fast_l") == 0) return EngineMode::PresetL_Fast;
     if (_wcsicmp(s, L"k_fp8") == 0   || _wcsicmp(s, L"k") == 0 || _wcsicmp(s, L"fp8") == 0) return EngineMode::PresetK_FP8;
     if (_wcsicmp(s, L"k_fast") == 0  || _wcsicmp(s, L"k_turbo") == 0 || _wcsicmp(s, L"turbo") == 0) return EngineMode::PresetK_Fast;
     if (_wcsicmp(s, L"off") == 0     || _wcsicmp(s, L"disabled") == 0 || _wcsicmp(s, L"0") == 0) return EngineMode::Off;
@@ -240,14 +299,79 @@ struct RuntimeConfig {
     bool loaded = false;
     bool enabled = true;
     TriggerMode trigger_mode = TriggerMode::Preset;
-    EngineMode preset_a_mode = EngineMode::PresetK_Fast;  // Preset A (1)  = Turbo Preset K FP8+QAT (Mode 16)
-    EngineMode preset_n_mode = EngineMode::PresetM_Exact; // Preset N (14) = Optimized Preset M v1.5 Exact
-    EngineMode preset_o_mode = EngineMode::PresetM_Fast;  // Preset O (15) = Optimized Preset M v1.5 Fast
+    EngineMode preset_a_mode = EngineMode::PresetK_Fast;  // Preset A (1)  = K (FP8)
+    EngineMode preset_b_mode = EngineMode::PresetL_Exact; // Preset B (2)  = Exact L
+    EngineMode preset_c_mode = EngineMode::PresetL_Fast;  // Preset C (3)  = Fast L (Turbo)
+    EngineMode preset_n_mode = EngineMode::PresetM_Exact; // Preset N (14) = Exact M
+    EngineMode preset_o_mode = EngineMode::PresetM_Fast;  // Preset O (15) = Fast M
     std::string weights_path_m;
     std::string weights_path_k;
+    std::string weights_path_l;
 };
 RuntimeConfig g_cfg;
 std::atomic<bool> g_use_blackwell{true};
+
+// OptiScaler Plugin SDK state (active when loaded via custom\ODD DLSS\dlss\nvngx.dll)
+static constexpr int32_t kOptiPresetCount = 6;
+static const char* const kOptiPresetNames[kOptiPresetCount] = {
+    "K (FP8)",
+    "Exact M",
+    "Fast M",
+    "Exact L",
+    "Fast L",
+    "Follow OptiScaler Preset",
+};
+static const char* const kOptiPresetDescs[kOptiPresetCount] = {
+    "DLSS 4 Preset K — FP8 Turbo Mode 16 (50.03 dB, 1.42x-1.55x vs Stock K)",
+    "DLSS 4.5 Preset M — v1.6.1 Exact Pure-FP8 (52.94 dB, 0 out, 1.22x vs Stock M)",
+    "DLSS 4.5 Preset M — v1.6.1 Fast Pure-FP8 (48.46 dB, 1.34x-1.38x vs Stock M)",
+    "DLSS 4.5 Preset L — Exact 4x4+Cat5+5x5 Pure-FP8 (53.19 / 59.79 dB, 0 out)",
+    "DLSS 4.5 Preset L — Turbo 2x2+1tap-H2+TEX Pure-FP8 (57.90 dB @ 4K, 1.62x vs Stock L)",
+    "Maps OptiScaler Render Presets: A=K(FP8), N=Exact M, O=Fast M, L/B=Exact L, C=Fast L",
+};
+const OptiPluginApi* g_opti_api = nullptr;
+OptiPlugin*          g_opti_plugin = nullptr;
+std::atomic<bool>    g_opti_plugin_active{false};
+std::atomic<int32_t> g_opti_preset_idx{0}; // Default: 0 = K (FP8) in custom upscaler mode
+bool                 g_opti_unsaved = false;
+
+std::mutex  g_status_mtx;
+std::string g_status_api = "None";
+std::string g_status_engine = "Idle";
+std::string g_status_gpu = "Detecting...";
+std::string g_status_res = "-";
+
+static void update_runtime_status(const char* api_tag, const char* eng, const std::string& gpu, int rw, int rh, int ow, int oh) {
+    std::lock_guard<std::mutex> lk(g_status_mtx);
+    g_status_api = api_tag ? api_tag : "-";
+    g_status_engine = eng ? eng : "-";
+    if (!gpu.empty()) g_status_gpu = gpu;
+    char rb[64];
+    snprintf(rb, sizeof(rb), "%dx%d -> %dx%d", rw, rh, ow, oh);
+    g_status_res = rb;
+}
+
+static bool is_optiscaler_custom_provider() {
+    if (g_opti_plugin_active.load(std::memory_order_relaxed)) return true;
+    // Also detect custom\<name>\dlss\ path even before OptiPluginInit finishes
+    if (!g_self_path.empty()) {
+        std::wstring low = g_self_path;
+        for (auto& ch : low) ch = towlower(ch);
+        if (low.find(L"\\custom\\") != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+static EngineMode opti_preset_idx_to_mode(int32_t idx) {
+    switch (idx) {
+        case 0: return EngineMode::PresetK_Fast;
+        case 1: return EngineMode::PresetM_Exact;
+        case 2: return EngineMode::PresetM_Fast;
+        case 3: return EngineMode::PresetL_Exact;
+        case 4: return EngineMode::PresetL_Fast;
+        default: return EngineMode::Off;
+    }
+}
 
 static std::wstring get_parent_dir(const std::wstring& path) {
     size_t slash = path.find_last_of(L"\\/");
@@ -381,27 +505,37 @@ void load_config_once() {
     DWORD attr = GetFileAttributesW(ini_path.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
         int en = GetPrivateProfileIntW(L"BlackwellNGX", L"Enabled", 1, ini_path.c_str());
-        wchar_t tbuf[64] = {}, abuf[64] = {}, nbuf[64] = {}, obuf[64] = {}, wmbuf[MAX_PATH] = {}, wkbuf[MAX_PATH] = {};
+        wchar_t tbuf[64] = {}, abuf[64] = {}, bbuf[64] = {}, cbuf[64] = {}, nbuf[64] = {}, obuf[64] = {};
+        wchar_t wmbuf[MAX_PATH] = {}, wkbuf[MAX_PATH] = {}, wlbuf[MAX_PATH] = {};
         GetPrivateProfileStringW(L"BlackwellNGX", L"TriggerMode", L"preset", tbuf, 64, ini_path.c_str());
         GetPrivateProfileStringW(L"BlackwellNGX", L"PresetA", L"k_fast", abuf, 64, ini_path.c_str());
+        GetPrivateProfileStringW(L"BlackwellNGX", L"PresetB", L"l_exact", bbuf, 64, ini_path.c_str());
+        GetPrivateProfileStringW(L"BlackwellNGX", L"PresetC", L"l_fast", cbuf, 64, ini_path.c_str());
         GetPrivateProfileStringW(L"BlackwellNGX", L"PresetN", L"m_exact", nbuf, 64, ini_path.c_str());
         GetPrivateProfileStringW(L"BlackwellNGX", L"PresetO", L"m_fast", obuf, 64, ini_path.c_str());
         GetPrivateProfileStringW(L"BlackwellNGX", L"WeightsPathM", L"", wmbuf, MAX_PATH, ini_path.c_str());
         GetPrivateProfileStringW(L"BlackwellNGX", L"WeightsPathK", L"", wkbuf, MAX_PATH, ini_path.c_str());
+        GetPrivateProfileStringW(L"BlackwellNGX", L"WeightsPathL", L"", wlbuf, MAX_PATH, ini_path.c_str());
         g_cfg.enabled = (en != 0);
         g_cfg.trigger_mode = (_wcsicmp(tbuf, L"always") == 0) ? TriggerMode::Always : TriggerMode::Preset;
         g_cfg.preset_a_mode = parse_engine_mode(abuf, EngineMode::PresetK_Fast);
+        g_cfg.preset_b_mode = parse_engine_mode(bbuf, EngineMode::PresetL_Exact);
+        g_cfg.preset_c_mode = parse_engine_mode(cbuf, EngineMode::PresetL_Fast);
         g_cfg.preset_n_mode = parse_engine_mode(nbuf, EngineMode::PresetM_Exact);
         g_cfg.preset_o_mode = parse_engine_mode(obuf, EngineMode::PresetM_Fast);
         if (wmbuf[0]) g_cfg.weights_path_m = wide_to_utf8(wmbuf);
         if (wkbuf[0]) g_cfg.weights_path_k = wide_to_utf8(wkbuf);
+        if (wlbuf[0]) g_cfg.weights_path_l = wide_to_utf8(wlbuf);
         g_use_blackwell.store(g_cfg.enabled);
-        log_msg("Loaded INI: Enabled=%d TriggerMode=%s PresetA='%s' PresetN='%s' PresetO='%s'",
+        log_msg("Loaded INI: Enabled=%d TriggerMode=%s PresetA='%s' PresetB='%s' PresetC='%s' PresetN='%s' PresetO='%s'",
                 en, g_cfg.trigger_mode == TriggerMode::Always ? "always" : "preset",
-                engine_mode_name(g_cfg.preset_a_mode), engine_mode_name(g_cfg.preset_n_mode), engine_mode_name(g_cfg.preset_o_mode));
+                engine_mode_name(g_cfg.preset_a_mode), engine_mode_name(g_cfg.preset_b_mode), engine_mode_name(g_cfg.preset_c_mode),
+                engine_mode_name(g_cfg.preset_n_mode), engine_mode_name(g_cfg.preset_o_mode));
     } else {
-        log_msg("Defaults active (no INI required): Preset A(1)='%s', Preset N(14)='%s', Preset O(15)='%s', B-M=Stock DLSS",
-                engine_mode_name(g_cfg.preset_a_mode), engine_mode_name(g_cfg.preset_n_mode), engine_mode_name(g_cfg.preset_o_mode));
+        log_msg("Defaults active: customProvider=%d | A='%s' B='%s' C='%s' N='%s' O='%s'",
+                int(is_optiscaler_custom_provider()),
+                engine_mode_name(g_cfg.preset_a_mode), engine_mode_name(g_cfg.preset_b_mode), engine_mode_name(g_cfg.preset_c_mode),
+                engine_mode_name(g_cfg.preset_n_mode), engine_mode_name(g_cfg.preset_o_mode));
     }
 }
 
@@ -618,8 +752,14 @@ std::vector<std::string> find_stock_dlss_dll_candidates() {
         wchar_t mpath[MAX_PATH] = {};
         if (GetModuleFileNameW(hm, mpath, MAX_PATH) > 0) push_unique(mpath);
     }
-    // 2. Next to our nvngx.dll
-    if (!g_self_dir.empty()) push_unique(g_self_dir + L"\\nvngx_dlss.dll");
+    // 2. Next to our nvngx.dll (and up to 3 parent dirs for custom\ODD DLSS\dlss\nvngx.dll!)
+    if (!g_self_dir.empty()) {
+        std::wstring d = g_self_dir;
+        for (int up = 0; up < 4 && !d.empty(); ++up) {
+            push_unique(d + L"\\nvngx_dlss.dll");
+            d = get_parent_dir(d);
+        }
+    }
     // 3. Next to game .exe
     {
         wchar_t epath[MAX_PATH] = {};
@@ -798,6 +938,57 @@ bool ensure_model_k_loaded() {
     return false;
 }
 
+std::mutex g_model_l_mtx;
+bool g_model_l_loaded = false;
+bpl::ModelL g_model_l;
+
+bool ensure_model_l_loaded() {
+    std::lock_guard<std::mutex> lk(g_model_l_mtx);
+    if (g_model_l_loaded) return true;
+
+    load_config_once();
+    std::string dll_dir_u8 = wide_to_utf8(g_self_dir);
+    std::string cache_dir  = get_global_cache_dir_u8();
+    std::string cache_path = cache_dir + "\\preset_l.bpl";
+
+    std::vector<std::string> candidates;
+    if (!g_cfg.weights_path_l.empty()) candidates.push_back(g_cfg.weights_path_l);
+    candidates.push_back(dll_dir_u8 + "\\preset_l.bpl");
+    if (cache_path != dll_dir_u8 + "\\preset_l.bpl") candidates.push_back(cache_path);
+
+    for (const auto& p : candidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(p, ec)) {
+            std::string err;
+            if (bpl::load_bpl(p, g_model_l, &err)) {
+                g_model_l_loaded = true;
+                log_msg("Loaded cached Preset L weights: %s", p.c_str());
+                return true;
+            }
+            log_msg("Failed loading Preset L weights '%s': %s", p.c_str(), err.c_str());
+        }
+    }
+
+    // One-time automatic local extraction from user's own nvngx_dlss.dll -> %LOCALAPPDATA%\OddDLSS\preset_l.bpl
+    auto dlls = find_stock_dlss_dll_candidates();
+    for (const auto& dlss_path : dlls) {
+        log_msg("First-run auto-extract: scanning '%s' for Preset L weights...", dlss_path.c_str());
+        std::string err;
+        if (bpl::extract_preset_l_from_dll(dlss_path, cache_path, &err)) {
+            if (bpl::load_bpl(cache_path, g_model_l, &err)) {
+                g_model_l_loaded = true;
+                log_msg("Auto-extracted and cached Preset L weights -> '%s' (one-time setup complete!)", cache_path.c_str());
+                return true;
+            }
+        } else {
+            log_msg("  Skipped '%s' for Preset L: %s", dlss_path.c_str(), err.c_str());
+        }
+    }
+
+    log_msg("ERROR: Could not find or extract Preset L weights (make sure nvngx_dlss.dll 310.5+ is present)");
+    return false;
+}
+
 // =============================================================================
 // 4. Parameter Helpers & Direct Snippet Bridges (nvngx_dlss.dll / nvngx_dlssg.dll)
 // =============================================================================
@@ -816,6 +1007,13 @@ ID3D11Resource* get_param_res_d3d11(const NVSDK_NGX_Parameter* p, const char* na
     if (NVSDK_NGX_SUCCEED(p->Get(name, &r)) && r) return r;
     void* vp = nullptr;
     if (NVSDK_NGX_SUCCEED(p->Get(name, &vp)) && vp) return reinterpret_cast<ID3D11Resource*>(vp);
+    return nullptr;
+}
+
+const NVSDK_NGX_Resource_VK* get_param_res_vk(const NVSDK_NGX_Parameter* p, const char* name) {
+    if (!p) return nullptr;
+    void* vp = nullptr;
+    if (NVSDK_NGX_SUCCEED(p->Get(name, &vp)) && vp) return reinterpret_cast<const NVSDK_NGX_Resource_VK*>(vp);
     return nullptr;
 }
 
@@ -921,10 +1119,24 @@ struct DirectDlssSnippet {
     using PFN_D11_Release = NVSDK_NGX_Result (NVSDK_CONV*)(NVSDK_NGX_Handle*);
     using PFN_D11_Shutdown1 = NVSDK_NGX_Result (NVSDK_CONV*)(ID3D11Device*);
 
+    using PFN_VK_Init_Ext2 = NVSDK_NGX_Result (NVSDK_CONV*)(
+        unsigned long long, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice,
+        PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, NVSDK_NGX_Version, const NVSDK_NGX_Parameter*);
+    using PFN_VK_PopParams = NVSDK_NGX_Result (NVSDK_CONV*)(NVSDK_NGX_Parameter*);
+    using PFN_VK_Create = NVSDK_NGX_Result (NVSDK_CONV*)(
+        VkCommandBuffer, NVSDK_NGX_Feature, const NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+    using PFN_VK_Create1 = NVSDK_NGX_Result (NVSDK_CONV*)(
+        VkDevice, VkCommandBuffer, NVSDK_NGX_Feature, const NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+    using PFN_VK_Eval = NVSDK_NGX_Result (NVSDK_CONV*)(
+        VkCommandBuffer, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback);
+    using PFN_VK_Release = NVSDK_NGX_Result (NVSDK_CONV*)(NVSDK_NGX_Handle*);
+    using PFN_VK_Shutdown1 = NVSDK_NGX_Result (NVSDK_CONV*)(VkDevice);
+
     std::mutex mtx;
     HMODULE mod = nullptr;
     ID3D12Device* inited_d12 = nullptr;
     ID3D11Device* inited_d11 = nullptr;
+    VkDevice      inited_vk  = VK_NULL_HANDLE;
 
     PFN_D12_Init_Ext  Init_Ext = nullptr;
     PFN_D12_PopParams PopulateParameters = nullptr;
@@ -939,6 +1151,14 @@ struct DirectDlssSnippet {
     PFN_D11_Eval      D11_EvaluateFeature = nullptr;
     PFN_D11_Release   D11_ReleaseFeature = nullptr;
     PFN_D11_Shutdown1 D11_Shutdown1 = nullptr;
+
+    PFN_VK_Init_Ext2  VK_Init_Ext2 = nullptr;
+    PFN_VK_PopParams  VK_PopulateParameters = nullptr;
+    PFN_VK_Create     VK_CreateFeature = nullptr;
+    PFN_VK_Create1    VK_CreateFeature1 = nullptr;
+    PFN_VK_Eval       VK_EvaluateFeature = nullptr;
+    PFN_VK_Release    VK_ReleaseFeature = nullptr;
+    PFN_VK_Shutdown1  VK_Shutdown1 = nullptr;
 
     bool ensure_module_locked() {
         if (mod) return true;
@@ -960,6 +1180,14 @@ struct DirectDlssSnippet {
         D11_EvaluateFeature    = reinterpret_cast<PFN_D11_Eval>(GetProcAddress(mod, "NVSDK_NGX_D3D11_EvaluateFeature"));
         D11_ReleaseFeature     = reinterpret_cast<PFN_D11_Release>(GetProcAddress(mod, "NVSDK_NGX_D3D11_ReleaseFeature"));
         D11_Shutdown1          = reinterpret_cast<PFN_D11_Shutdown1>(GetProcAddress(mod, "NVSDK_NGX_D3D11_Shutdown1"));
+
+        VK_Init_Ext2           = reinterpret_cast<PFN_VK_Init_Ext2>(GetProcAddress(mod, "NVSDK_NGX_VULKAN_Init_Ext2"));
+        VK_PopulateParameters  = reinterpret_cast<PFN_VK_PopParams>(GetProcAddress(mod, "NVSDK_NGX_VULKAN_PopulateParameters_Impl"));
+        VK_CreateFeature       = reinterpret_cast<PFN_VK_Create>(GetProcAddress(mod, "NVSDK_NGX_VULKAN_CreateFeature"));
+        VK_CreateFeature1      = reinterpret_cast<PFN_VK_Create1>(GetProcAddress(mod, "NVSDK_NGX_VULKAN_CreateFeature1"));
+        VK_EvaluateFeature     = reinterpret_cast<PFN_VK_Eval>(GetProcAddress(mod, "NVSDK_NGX_VULKAN_EvaluateFeature"));
+        VK_ReleaseFeature      = reinterpret_cast<PFN_VK_Release>(GetProcAddress(mod, "NVSDK_NGX_VULKAN_ReleaseFeature"));
+        VK_Shutdown1           = reinterpret_cast<PFN_VK_Shutdown1>(GetProcAddress(mod, "NVSDK_NGX_VULKAN_Shutdown1"));
         return true;
     }
 
@@ -989,6 +1217,20 @@ struct DirectDlssSnippet {
         return true;
     }
 
+    bool ensure_ready_vulkan(const VkDeviceContext& ctx, const NVSDK_NGX_Parameter* params) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!ctx.inst || !ctx.pd || !ctx.dev || !ensure_module_locked()) return false;
+        if (!VK_Init_Ext2 || (!VK_CreateFeature && !VK_CreateFeature1) || !VK_EvaluateFeature || !VK_ReleaseFeature) return false;
+        if (inited_vk != ctx.dev) {
+            std::wstring adp = get_saved_app_data_path();
+            NVSDK_NGX_Result r = VK_Init_Ext2(get_saved_app_id(), adp.c_str(), ctx.inst, ctx.pd, ctx.dev,
+                                              ctx.gipa, ctx.gdpa, NVSDK_NGX_Version_API, params);
+            if (NVSDK_NGX_FAILED(r)) return false;
+            inited_vk = ctx.dev;
+        }
+        return true;
+    }
+
     void shutdown_device(ID3D12Device* dev) {
         std::lock_guard<std::mutex> lk(mtx);
         if (inited_d12 && (!dev || inited_d12 == dev)) {
@@ -1002,6 +1244,14 @@ struct DirectDlssSnippet {
         if (inited_d11 && (!dev || inited_d11 == dev)) {
             if (D11_Shutdown1) D11_Shutdown1(inited_d11);
             inited_d11 = nullptr;
+        }
+    }
+
+    void shutdown_device_vulkan(VkDevice dev) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (inited_vk && (!dev || inited_vk == dev)) {
+            if (VK_Shutdown1) VK_Shutdown1(inited_vk);
+            inited_vk = VK_NULL_HANDLE;
         }
     }
 };
@@ -1165,33 +1415,55 @@ static PresetDecision evaluate_preset_decision(const NVSDK_NGX_Parameter* p) {
         };
         for (const char* k : all_keys) {
             unsigned int v = get_param_ui(p, k, 0u) & 0x7FFFFFFFu;
-            if (v == kPresetAEnum || v == kPresetNEnum || v == kPresetOEnum) { d.preset = v; break; }
+            if (v == kPresetAEnum || v == kPresetBEnum || v == kPresetCEnum ||
+                v == kPresetNEnum || v == kPresetOEnum ||
+                (is_optiscaler_custom_provider() && v == kPresetLEnum)) {
+                d.preset = v;
+                break;
+            }
         }
     }
 
-    if (g_cfg.trigger_mode == TriggerMode::Always) {
+    // 1. OptiScaler Custom Upscaler Mode (custom\ODD DLSS\dlss\nvngx.dll):
+    //    Uses the exact preset selected in OptiScaler's PLUGINS -> ODD DLSS tab (0..4) directly!
+    const bool custom_prov = is_optiscaler_custom_provider();
+    const int32_t pidx = g_opti_preset_idx.load(std::memory_order_relaxed);
+    if (custom_prov && pidx >= 0 && pidx <= 4) {
         d.should_intercept = true;
-        if (d.preset == kPresetAEnum && g_cfg.preset_a_mode != EngineMode::Off) {
+        d.mode = opti_preset_idx_to_mode(pidx);
+        return d;
+    }
+
+    // 2. Follow OptiScaler Render Preset (custom mode pidx == 5) or Legacy drop-in nvngx.dll mode
+    auto match_preset = [&](unsigned int pr, EngineMode& out_m) -> bool {
+        if (pr == kPresetAEnum && g_cfg.preset_a_mode != EngineMode::Off) { out_m = g_cfg.preset_a_mode; return true; }
+        if (pr == kPresetBEnum && g_cfg.preset_b_mode != EngineMode::Off) { out_m = g_cfg.preset_b_mode; return true; }
+        if (pr == kPresetCEnum && g_cfg.preset_c_mode != EngineMode::Off) { out_m = g_cfg.preset_c_mode; return true; }
+        if (pr == kPresetNEnum && g_cfg.preset_n_mode != EngineMode::Off) { out_m = g_cfg.preset_n_mode; return true; }
+        if (pr == kPresetOEnum && g_cfg.preset_o_mode != EngineMode::Off) { out_m = g_cfg.preset_o_mode; return true; }
+        if (custom_prov && pr == kPresetLEnum) { out_m = EngineMode::PresetL_Exact; return true; }
+        if (custom_prov && pr == kPresetMEnum) { out_m = EngineMode::PresetM_Exact; return true; }
+        if (custom_prov && pr == kPresetKEnum) { out_m = EngineMode::PresetK_Fast;  return true; }
+        return false;
+    };
+
+    if (g_cfg.trigger_mode == TriggerMode::Always || custom_prov) {
+        d.should_intercept = true;
+        EngineMode matched = EngineMode::Off;
+        if (match_preset(d.preset, matched)) {
+            d.mode = matched;
+        } else if (g_cfg.preset_a_mode != EngineMode::Off) {
             d.mode = g_cfg.preset_a_mode;
-        } else if (d.preset == kPresetOEnum && g_cfg.preset_o_mode != EngineMode::Off) {
-            d.mode = g_cfg.preset_o_mode;
         } else if (g_cfg.preset_n_mode != EngineMode::Off) {
             d.mode = g_cfg.preset_n_mode;
-        } else if (g_cfg.preset_o_mode != EngineMode::Off) {
-            d.mode = g_cfg.preset_o_mode;
         } else {
             d.should_intercept = false;
         }
     } else {
-        if (d.preset == kPresetAEnum && g_cfg.preset_a_mode != EngineMode::Off) {
+        EngineMode matched = EngineMode::Off;
+        if (match_preset(d.preset, matched)) {
             d.should_intercept = true;
-            d.mode = g_cfg.preset_a_mode;
-        } else if (d.preset == kPresetNEnum && g_cfg.preset_n_mode != EngineMode::Off) {
-            d.should_intercept = true;
-            d.mode = g_cfg.preset_n_mode;
-        } else if (d.preset == kPresetOEnum && g_cfg.preset_o_mode != EngineMode::Off) {
-            d.should_intercept = true;
-            d.mode = g_cfg.preset_o_mode;
+            d.mode = matched;
         }
     }
     return d;
@@ -1220,11 +1492,15 @@ struct ScopedPresetSanitizer {
             unsigned int u = 0;
             if (NVSDK_NGX_SUCCEED(p->Get(k, &u))) {
                 unsigned int um = u & 0x7FFFFFFFu;
-                if (um == kPresetAEnum || um == kPresetNEnum || um == kPresetOEnum) {
+                if (um == kPresetAEnum || um == kPresetBEnum || um == kPresetCEnum || um == kPresetNEnum || um == kPresetOEnum) {
                     saved.push_back({ k, u });
                     EngineMode m = (um == kPresetNEnum) ? g_cfg.preset_n_mode
-                                 : (um == kPresetAEnum) ? g_cfg.preset_a_mode : g_cfg.preset_o_mode;
-                    p->Set(k, (u & 0x80000000u) | (engine_is_preset_m(m) ? kPresetMEnum : kPresetKEnum));
+                                 : (um == kPresetOEnum) ? g_cfg.preset_o_mode
+                                 : (um == kPresetBEnum) ? g_cfg.preset_b_mode
+                                 : (um == kPresetCEnum) ? g_cfg.preset_c_mode : g_cfg.preset_a_mode;
+                    unsigned int stock_pr = engine_is_preset_l(m) ? kPresetLEnum
+                                          : engine_is_preset_m(m) ? kPresetMEnum : kPresetKEnum;
+                    p->Set(k, (u & 0x80000000u) | stock_pr);
                 }
             }
         }
@@ -1318,6 +1594,12 @@ struct CubinCandidate {
 };
 
 static int cubin_res_id_for(EngineMode mode, GpuArch arch) {
+    if (engine_is_preset_l(mode)) {
+        if (arch == GpuArch::SM89) {
+            return (mode == EngineMode::PresetL_Fast) ? IDR_CUBIN_L_FAST_SM89 : IDR_CUBIN_L_EXACT_SM89;
+        }
+        return (mode == EngineMode::PresetL_Fast) ? IDR_CUBIN_L_FAST_SM120 : IDR_CUBIN_L_EXACT_SM120;
+    }
     if (engine_is_preset_m(mode)) {
         if (arch == GpuArch::SM89) {
             return (mode == EngineMode::PresetM_Fast) ? IDR_CUBIN_M_FAST_SM89 : IDR_CUBIN_M_EXACT_SM89;
@@ -1356,8 +1638,9 @@ struct DlssD3D12Instance {
     bool depth_inverted = true;
     bool auto_exposure = false;
 
-    std::unique_ptr<bpm::NvapiCubinPipeline> pipe_m;
-    std::unique_ptr<bpk::NvapiKPipeline>     pipe_k;
+    std::unique_ptr<bpm::NvapiCubinPipeline>  pipe_m;
+    std::unique_ptr<bpk::NvapiKPipeline>      pipe_k;
+    std::unique_ptr<bpl::NvapiCubinPipelineL> pipe_l;
     bool init_attempted = false;
     int frame_idx = 0;
     bool last_was_blackwell = false;
@@ -1368,7 +1651,44 @@ struct DlssD3D12Instance {
             destroy();
         }
         dev = device;
-        if (engine_is_preset_m(mode)) {
+        if (engine_is_preset_l(mode)) {
+            if (!bpl::NvapiCubinApiL::get().available()) return false;
+            if (pipe_l) return pipe_l->ensure_resolution(rw, rh, out_w, out_h);
+            if (init_attempted) return false;
+            init_attempted = true;
+            if (!ensure_model_l_loaded()) return false;
+            std::string gpu_name;
+            const GpuArch detected_arch = detect_gpu_arch_nvapi(gpu_name);
+            CubinCandidate cands[2]{};
+            const int ncands = get_cubin_candidates(mode, detected_arch, cands);
+            bool ok = false;
+            for (int i = 0; i < ncands; ++i) {
+                const uint8_t* cdata = nullptr;
+                uint32_t csize = 0;
+                if (!load_rcdata(cands[i].res_id, cdata, csize)) continue;
+                auto p = std::make_unique<bpl::NvapiCubinPipelineL>();
+                if (p->init(dev, g_model_l, cdata, csize) && p->ensure_resolution(rw, rh, out_w, out_h)) {
+                    pipe_l = std::move(p);
+                    active_arch = cands[i].arch;
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) {
+                log_msg("WARNING: D3D12 Preset L pipeline init(%dx%d -> %dx%d) failed on '%s' (%s)!",
+                        rw, rh, out_w, out_h, gpu_name.empty() ? "unknown GPU" : gpu_name.c_str(), gpu_arch_name(detected_arch));
+                return false;
+            }
+            frame_idx = 0;
+            update_runtime_status("D3D12", engine_mode_name(mode, active_arch), gpu_name, rw, rh, out_w, out_h);
+            log_msg("Initialized D3D12 Odd DLSS [%s] on '%s' (%s): %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
+                    engine_mode_name(mode, active_arch),
+                    gpu_name.empty() ? "NVIDIA GPU" : gpu_name.c_str(),
+                    gpu_arch_name(active_arch),
+                    rw, rh, out_w, out_h,
+                    int(is_hdr), int(mv_low_res), int(mv_jittered), int(depth_inverted), int(auto_exposure));
+            return true;
+        } else if (engine_is_preset_m(mode)) {
             if (!bpm::NvapiCubinApi::get().available()) return false;
             if (pipe_m) return pipe_m->ensure_resolution(rw, rh, out_w, out_h);
             if (init_attempted) return false;
@@ -1397,6 +1717,7 @@ struct DlssD3D12Instance {
                 return false;
             }
             frame_idx = 0;
+            update_runtime_status("D3D12", engine_mode_name(mode, active_arch), gpu_name, rw, rh, out_w, out_h);
             log_msg("Initialized D3D12 Odd DLSS [%s] on '%s' (%s): %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
                     engine_mode_name(mode, active_arch),
                     gpu_name.empty() ? "NVIDIA GPU" : gpu_name.c_str(),
@@ -1437,6 +1758,7 @@ struct DlssD3D12Instance {
                 return false;
             }
             frame_idx = 0;
+            update_runtime_status("D3D12", engine_mode_name(mode, active_arch), gpu_name, rw, rh, out_w, out_h);
             log_msg("Initialized D3D12 Odd DLSS [%s] on '%s' (%s): %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
                     engine_mode_name(mode, active_arch),
                     gpu_name.empty() ? "NVIDIA GPU" : gpu_name.c_str(),
@@ -1450,6 +1772,7 @@ struct DlssD3D12Instance {
     void destroy() {
         if (pipe_m) { pipe_m->destroy(); pipe_m.reset(); }
         if (pipe_k) { pipe_k->destroy(); pipe_k.reset(); }
+        if (pipe_l) { pipe_l->destroy(); pipe_l.reset(); }
         init_attempted = false;
     }
 };
@@ -1472,8 +1795,9 @@ struct DlssD3D11Instance {
     bool depth_inverted = true;
     bool auto_exposure = false;
 
-    std::unique_ptr<bpm::NvapiD3D11CubinPipeline> pipe_m;
-    std::unique_ptr<bpk::NvapiD3D11KPipeline>     pipe_k;
+    std::unique_ptr<bpm::NvapiD3D11CubinPipeline>  pipe_m;
+    std::unique_ptr<bpk::NvapiD3D11KPipeline>      pipe_k;
+    std::unique_ptr<bpl::NvapiD3D11CubinPipelineL> pipe_l;
     bool init_attempted = false;
     int frame_idx = 0;
     bool last_was_blackwell = false;
@@ -1484,7 +1808,44 @@ struct DlssD3D11Instance {
             destroy();
         }
         dev = device;
-        if (engine_is_preset_m(mode)) {
+        if (engine_is_preset_l(mode)) {
+            if (!bpl::NvapiD3D11CubinApiL::get().available()) return false;
+            if (pipe_l) return pipe_l->ensure_resolution(rw, rh, out_w, out_h);
+            if (init_attempted) return false;
+            init_attempted = true;
+            if (!ensure_model_l_loaded()) return false;
+            std::string gpu_name;
+            const GpuArch detected_arch = detect_gpu_arch_nvapi(gpu_name);
+            CubinCandidate cands[2]{};
+            const int ncands = get_cubin_candidates(mode, detected_arch, cands);
+            bool ok = false;
+            for (int i = 0; i < ncands; ++i) {
+                const uint8_t* cdata = nullptr;
+                uint32_t csize = 0;
+                if (!load_rcdata(cands[i].res_id, cdata, csize)) continue;
+                auto p = std::make_unique<bpl::NvapiD3D11CubinPipelineL>();
+                if (p->init(dev, g_model_l, cdata, csize) && p->ensure_resolution(rw, rh, out_w, out_h)) {
+                    pipe_l = std::move(p);
+                    active_arch = cands[i].arch;
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) {
+                log_msg("WARNING: D3D11 Preset L pipeline init(%dx%d -> %dx%d) failed on '%s' (%s)!",
+                        rw, rh, out_w, out_h, gpu_name.empty() ? "unknown GPU" : gpu_name.c_str(), gpu_arch_name(detected_arch));
+                return false;
+            }
+            frame_idx = 0;
+            update_runtime_status("D3D11", engine_mode_name(mode, active_arch), gpu_name, rw, rh, out_w, out_h);
+            log_msg("Initialized D3D11 Odd DLSS [%s] on '%s' (%s): %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
+                    engine_mode_name(mode, active_arch),
+                    gpu_name.empty() ? "NVIDIA GPU" : gpu_name.c_str(),
+                    gpu_arch_name(active_arch),
+                    rw, rh, out_w, out_h,
+                    int(is_hdr), int(mv_low_res), int(mv_jittered), int(depth_inverted), int(auto_exposure));
+            return true;
+        } else if (engine_is_preset_m(mode)) {
             if (!bpm::NvapiD3D11CubinApi::get().available()) return false;
             if (pipe_m) return pipe_m->ensure_resolution(rw, rh, out_w, out_h);
             if (init_attempted) return false;
@@ -1513,6 +1874,7 @@ struct DlssD3D11Instance {
                 return false;
             }
             frame_idx = 0;
+            update_runtime_status("D3D11", engine_mode_name(mode, active_arch), gpu_name, rw, rh, out_w, out_h);
             log_msg("Initialized D3D11 Odd DLSS [%s] on '%s' (%s): %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
                     engine_mode_name(mode, active_arch),
                     gpu_name.empty() ? "NVIDIA GPU" : gpu_name.c_str(),
@@ -1552,7 +1914,129 @@ struct DlssD3D11Instance {
                 return false;
             }
             frame_idx = 0;
+            update_runtime_status("D3D11", engine_mode_name(mode, active_arch), gpu_name, rw, rh, out_w, out_h);
             log_msg("Initialized D3D11 Odd DLSS [%s] on '%s' (%s): %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
+                    engine_mode_name(mode, active_arch),
+                    gpu_name.empty() ? "NVIDIA GPU" : gpu_name.c_str(),
+                    gpu_arch_name(active_arch),
+                    rw, rh, out_w, out_h,
+                    int(is_hdr), int(mv_low_res), int(mv_jittered), int(depth_inverted), int(auto_exposure));
+            return true;
+        }
+    }
+
+    void destroy() {
+        if (pipe_m) { pipe_m->destroy(); pipe_m.reset(); }
+        if (pipe_k) { pipe_k->destroy(); pipe_k.reset(); }
+        if (pipe_l) { pipe_l->destroy(); pipe_l.reset(); }
+        init_attempted = false;
+    }
+};
+
+std::mutex g_d12_mtx;
+std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<DlssD3D12Instance>> g_d12_instances;
+
+std::mutex g_d11_mtx;
+std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<DlssD3D11Instance>> g_d11_instances;
+
+struct DlssVulkanInstance {
+    NVSDK_NGX_Handle* handle = nullptr;
+    bool owns_synthetic_handle = false;
+    bool uses_direct_snippet = false;
+    VkDeviceContext vk_ctx{};
+    int max_rw = 0, max_rh = 0, ow = 0, oh = 0;
+    int create_flags = 0;
+    bool preset_intercept = false;
+    unsigned int requested_preset = 0;
+    EngineMode mode = EngineMode::PresetM_Exact;
+    GpuArch active_arch = GpuArch::Unknown;
+
+    bool is_hdr = true;
+    bool mv_low_res = true;
+    bool mv_jittered = false;
+    bool depth_inverted = true;
+    bool auto_exposure = false;
+
+    std::unique_ptr<bpm::VkCubinPipeline> pipe_m;
+    std::unique_ptr<bpk::VkKPipeline>     pipe_k;
+    bool init_attempted = false;
+    int frame_idx = 0;
+    bool last_was_blackwell = false;
+
+    bool init_runtime(int rw, int rh, int out_w, int out_h) {
+        if (!vk_ctx.inst || !vk_ctx.pd || !vk_ctx.dev) {
+            if (!lookup_vk_device_context(vk_ctx.dev, vk_ctx)) return false;
+        }
+        if (engine_is_preset_m(mode)) {
+            if (pipe_m) return pipe_m->ensure_resolution(rw, rh, out_w, out_h);
+            if (init_attempted) return false;
+            init_attempted = true;
+            if (!ensure_model_m_loaded()) return false;
+            std::string gpu_name;
+            const GpuArch detected_arch = detect_gpu_arch_nvapi(gpu_name);
+            CubinCandidate cands[2]{};
+            const int ncands = get_cubin_candidates(mode, detected_arch, cands);
+            bool ok = false;
+            for (int i = 0; i < ncands; ++i) {
+                const uint8_t* cdata = nullptr;
+                uint32_t csize = 0;
+                if (!load_rcdata(cands[i].res_id, cdata, csize)) continue;
+                auto p = std::make_unique<bpm::VkCubinPipeline>();
+                if (p->init(vk_ctx.inst, vk_ctx.pd, vk_ctx.dev, vk_ctx.gipa, vk_ctx.gdpa,
+                            g_model_m, rw, rh, out_w, out_h, cdata, csize)) {
+                    pipe_m = std::move(p);
+                    active_arch = cands[i].arch;
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) {
+                log_msg("WARNING: Vulkan Preset M pipeline init(%dx%d -> %dx%d) failed on '%s' (%s)!",
+                        rw, rh, out_w, out_h, gpu_name.empty() ? "unknown GPU" : gpu_name.c_str(), gpu_arch_name(detected_arch));
+                return false;
+            }
+            frame_idx = 0;
+            log_msg("Initialized Vulkan Odd DLSS [%s] on '%s' (%s): %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
+                    engine_mode_name(mode, active_arch),
+                    gpu_name.empty() ? "NVIDIA GPU" : gpu_name.c_str(),
+                    gpu_arch_name(active_arch),
+                    rw, rh, out_w, out_h,
+                    int(is_hdr), int(mv_low_res), int(mv_jittered), int(depth_inverted), int(auto_exposure));
+            return true;
+        } else {
+            if (pipe_k) return pipe_k->ensure_resolution(rw, rh, out_w, out_h);
+            if (init_attempted) return false;
+            init_attempted = true;
+            if (!ensure_model_k_loaded()) return false;
+            std::string gpu_name;
+            const GpuArch detected_arch = detect_gpu_arch_nvapi(gpu_name);
+            CubinCandidate cands[2]{};
+            const int ncands = get_cubin_candidates(mode, detected_arch, cands);
+            const bool fast_k = (mode == EngineMode::PresetK_Fast);
+            const int sm_cnt = bpk::NvapiCubinApi::get().sm_count;
+            bool ok = false;
+            for (int i = 0; i < ncands; ++i) {
+                const uint8_t* cdata = nullptr;
+                uint32_t csize = 0;
+                if (!load_rcdata(cands[i].res_id, cdata, csize)) continue;
+                auto p = std::make_unique<bpk::VkKPipeline>();
+                if (p->init(vk_ctx.inst, vk_ctx.pd, vk_ctx.dev, vk_ctx.gipa, vk_ctx.gdpa,
+                            g_model_k, rw, rh, out_w, out_h, cdata, csize, sm_cnt,
+                            /*use_fp8=*/true, /*use_fast_l_tex=*/false, /*apply_fp8_heuristics=*/!g_model_k_is_qat,
+                            /*use_l_quad_tex=*/false, /*fast_mode=*/fast_k)) {
+                    pipe_k = std::move(p);
+                    active_arch = cands[i].arch;
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) {
+                log_msg("WARNING: Vulkan Preset K FP8 pipeline init(%dx%d -> %dx%d) failed on '%s' (%s)!",
+                        rw, rh, out_w, out_h, gpu_name.empty() ? "unknown GPU" : gpu_name.c_str(), gpu_arch_name(detected_arch));
+                return false;
+            }
+            frame_idx = 0;
+            log_msg("Initialized Vulkan Odd DLSS [%s] on '%s' (%s): %dx%d -> %dx%d (HDR=%d MVLow=%d MVJit=%d DepthInv=%d AutoExp=%d)",
                     engine_mode_name(mode, active_arch),
                     gpu_name.empty() ? "NVIDIA GPU" : gpu_name.c_str(),
                     gpu_arch_name(active_arch),
@@ -1569,11 +2053,8 @@ struct DlssD3D11Instance {
     }
 };
 
-std::mutex g_d12_mtx;
-std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<DlssD3D12Instance>> g_d12_instances;
-
-std::mutex g_d11_mtx;
-std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<DlssD3D11Instance>> g_d11_instances;
+std::mutex g_vk_mtx;
+std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<DlssVulkanInstance>> g_vk_instances;
 
 static bool has_streamline_interposer() {
     static std::atomic<int> s_state{-1}; // -1=unchecked, 0=no, 1=yes
@@ -1709,6 +2190,13 @@ bool eval_blackwell_d3d12(DlssD3D12Instance& inst, ID3D12GraphicsCommandList* cm
             inst.is_hdr, inst.mv_low_res, inst.mv_jittered, inst.depth_inverted, inst.auto_exposure, reset);
         launch_err = inst.pipe_k->last_launch_status();
         launch_stg = inst.pipe_k->last_launch_stage();
+    } else if (inst.pipe_l) {
+        ok = inst.pipe_l->evaluate(
+            native_cmd, r_col, r_dep, r_mv, r_out, r_exp,
+            col_bx, col_by, dep_bx, dep_by, mv_bx, mv_by, out_bx, out_by,
+            rw, rh, ow, oh, mv_w, mv_h,
+            jx, jy, mv_sx, mv_sy, pre_exp, exp_scale,
+            inst.is_hdr, inst.mv_low_res, inst.mv_jittered, inst.depth_inverted, inst.auto_exposure, reset);
     }
     if (!ok) {
         static std::atomic<int> s_err_logs{0};
@@ -1815,6 +2303,13 @@ bool eval_blackwell_d3d11(DlssD3D11Instance& inst, ID3D11DeviceContext* ctx, con
             rw, rh, ow, oh, mv_w, mv_h,
             jx, jy, mv_sx, mv_sy, pre_exp, exp_scale,
             inst.is_hdr, inst.mv_low_res, inst.mv_jittered, inst.depth_inverted, inst.auto_exposure, reset);
+    } else if (inst.pipe_l) {
+        ok = inst.pipe_l->evaluate(
+            ctx, r_col, r_dep, r_mv, r_out, r_exp,
+            col_bx, col_by, dep_bx, dep_by, mv_bx, mv_by, out_bx, out_by,
+            rw, rh, ow, oh, mv_w, mv_h,
+            jx, jy, mv_sx, mv_sy, pre_exp, exp_scale,
+            inst.is_hdr, inst.mv_low_res, inst.mv_jittered, inst.depth_inverted, inst.auto_exposure, reset);
     }
     if (ok) {
         if (inst.frame_idx == 0) {
@@ -1833,6 +2328,116 @@ bool eval_blackwell_d3d11(DlssD3D11Instance& inst, ID3D11DeviceContext* ctx, con
         int32_t st = inst.pipe_m ? inst.pipe_m->last_launch_status() : (inst.pipe_k ? inst.pipe_k->last_launch_status() : 0);
         log_msg("WARNING: D3D11 evaluate failed (ctxType=%d nvapiStatus=%d outBind=0x%X sameColOut=%d) -> falling back to Stock DLSS",
                 int(ctx->GetType()), int(st), unsigned(dout.BindFlags), int(r_col == r_out));
+    }
+    return ok;
+}
+
+bool eval_blackwell_vulkan(DlssVulkanInstance& inst, VkCommandBuffer cmd, const NVSDK_NGX_Parameter* params) {
+    g_last_breadcrumb.store("eval_vk_enter");
+    if (!cmd || !params) return false;
+
+    const NVSDK_NGX_Resource_VK* r_col = get_param_res_vk(params, NVSDK_NGX_Parameter_Color);
+    const NVSDK_NGX_Resource_VK* r_dep = get_param_res_vk(params, NVSDK_NGX_Parameter_Depth);
+    const NVSDK_NGX_Resource_VK* r_mv  = get_param_res_vk(params, NVSDK_NGX_Parameter_MotionVectors);
+    const NVSDK_NGX_Resource_VK* r_out = get_param_res_vk(params, NVSDK_NGX_Parameter_Output);
+    const NVSDK_NGX_Resource_VK* r_exp = get_param_res_vk(params, NVSDK_NGX_Parameter_ExposureTexture);
+    if (!r_col || !r_dep || !r_mv || !r_out) return false;
+    if (r_col->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW ||
+        r_dep->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW ||
+        r_mv->Type  != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW ||
+        r_out->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) {
+        return false;
+    }
+
+    const auto& ci = r_col->Resource.ImageViewInfo;
+    const auto& di = r_dep->Resource.ImageViewInfo;
+    const auto& mi = r_mv->Resource.ImageViewInfo;
+    const auto& oi = r_out->Resource.ImageViewInfo;
+    const NVSDK_NGX_ImageViewInfo_VK* ei = (r_exp && r_exp->Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW)
+        ? &r_exp->Resource.ImageViewInfo : nullptr;
+    if (!ci.ImageView || !di.ImageView || !mi.ImageView || !oi.ImageView) return false;
+
+    uint32_t col_bx = get_param_ui(params, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, 0);
+    uint32_t col_by = get_param_ui(params, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, 0);
+    uint32_t dep_bx = get_param_ui(params, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 0);
+    uint32_t dep_by = get_param_ui(params, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, 0);
+    uint32_t mv_bx  = get_param_ui(params, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, 0);
+    uint32_t mv_by  = get_param_ui(params, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, 0);
+    uint32_t out_bx = get_param_ui(params, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, 0);
+    uint32_t out_by = get_param_ui(params, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, 0);
+
+    int rw = int(get_param_ui(params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 0));
+    int rh = int(get_param_ui(params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 0));
+    if (rw <= 0) rw = inst.max_rw > 0 ? inst.max_rw : int(ci.Width);
+    if (rh <= 0) rh = inst.max_rh > 0 ? inst.max_rh : int(ci.Height);
+    rw = std::min(rw, int(ci.Width) - int(col_bx));
+    rh = std::min(rh, int(ci.Height) - int(col_by));
+    rw = std::min(rw, int(di.Width) - int(dep_bx));
+    rh = std::min(rh, int(di.Height) - int(dep_by));
+
+    int ow = inst.ow > 0 ? inst.ow : int(oi.Width);
+    int oh = inst.oh > 0 ? inst.oh : int(oi.Height);
+    ow = std::min(ow, int(oi.Width) - int(out_bx));
+    oh = std::min(oh, int(oi.Height) - int(out_by));
+
+    int mv_w = inst.mv_low_res ? rw : ow;
+    int mv_h = inst.mv_low_res ? rh : oh;
+    mv_w = std::min(mv_w, int(mi.Width) - int(mv_bx));
+    mv_h = std::min(mv_h, int(mi.Height) - int(mv_by));
+    if (rw < 32 || rh < 32 || ow < 32 || oh < 32 || mv_w < 16 || mv_h < 16) return false;
+
+    float jx = get_param_f(params, NVSDK_NGX_Parameter_Jitter_Offset_X, 0.0f);
+    float jy = get_param_f(params, NVSDK_NGX_Parameter_Jitter_Offset_Y, 0.0f);
+    float mv_sx = get_param_f(params, NVSDK_NGX_Parameter_MV_Scale_X, 1.0f);
+    float mv_sy = get_param_f(params, NVSDK_NGX_Parameter_MV_Scale_Y, 1.0f);
+    if (mv_sx == 0.0f) mv_sx = 1.0f;
+    if (mv_sy == 0.0f) mv_sy = 1.0f;
+
+    float pre_exp = get_param_f(params, NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.0f);
+    if (!std::isfinite(pre_exp) || pre_exp <= 1e-6f) pre_exp = 1.0f;
+    float exp_scale = get_param_f(params, NVSDK_NGX_Parameter_DLSS_Exposure_Scale, 1.0f);
+    if (!std::isfinite(exp_scale) || exp_scale <= 1e-6f) exp_scale = 1.0f;
+
+    bool reset = (get_param_i(params, NVSDK_NGX_Parameter_Reset, 0) != 0) ||
+                 (inst.frame_idx == 0) || !inst.last_was_blackwell;
+
+    if (!inst.init_runtime(rw, rh, ow, oh)) return false;
+
+    if (inst.frame_idx == 0) {
+        log_msg("EvalFrame0(Vulkan %s): %dx%d -> %dx%d tex(c=%ux%u d=%ux%u m=%ux%u o=%ux%u) fmt(col=%d dep=%d mv=%d out=%d) sub(c=%u,%u d=%u,%u m=%u,%u o=%u,%u) preExp=%.3f mvS=(%.2f,%.2f) extExp=%d",
+                engine_mode_name(inst.mode, inst.active_arch), rw, rh, ow, oh,
+                ci.Width, ci.Height, di.Width, di.Height, mi.Width, mi.Height, oi.Width, oi.Height,
+                int(ci.Format), int(di.Format), int(mi.Format), int(oi.Format),
+                col_bx, col_by, dep_bx, dep_by, mv_bx, mv_by, out_bx, out_by,
+                pre_exp, mv_sx, mv_sy, int(ei != nullptr));
+    }
+
+    bool ok = false;
+    if (inst.pipe_m) {
+        ok = inst.pipe_m->evaluate(
+            cmd, ci, di, mi, oi, ei,
+            col_bx, col_by, dep_bx, dep_by, mv_bx, mv_by, out_bx, out_by,
+            rw, rh, ow, oh, mv_w, mv_h,
+            jx, jy, mv_sx, mv_sy, pre_exp, exp_scale,
+            inst.is_hdr, inst.mv_low_res, inst.mv_jittered, inst.depth_inverted, inst.auto_exposure, reset);
+    } else if (inst.pipe_k) {
+        ok = inst.pipe_k->evaluate(
+            cmd, ci, di, mi, oi, ei,
+            col_bx, col_by, dep_bx, dep_by, mv_bx, mv_by, out_bx, out_by,
+            rw, rh, ow, oh, mv_w, mv_h,
+            jx, jy, mv_sx, mv_sy, pre_exp, exp_scale,
+            inst.is_hdr, inst.mv_low_res, inst.mv_jittered, inst.depth_inverted, inst.auto_exposure, reset);
+    }
+    if (!ok) {
+        static std::atomic<int> s_vk_err_logs{0};
+        if (s_vk_err_logs.fetch_add(1) < 8) {
+            log_msg("WARNING: Vulkan %s evaluate() FAILED (outFmt=%d) -> falling back to Stock DLSS!",
+                    engine_mode_name(inst.mode, inst.active_arch), int(oi.Format));
+        }
+    }
+    if (ok) {
+        inst.frame_idx++;
+        inst.last_was_blackwell = true;
     }
     return ok;
 }
@@ -1927,6 +2532,30 @@ static void patch_capability_params(NVSDK_NGX_Parameter* p, bool is_d3d12 = true
         if (!dlssd_avail && g_d3d12_device && g_direct_dlssd.ensure_ready(g_d3d12_device, p) && g_direct_dlssd.PopulateParameters) {
             g_direct_dlssd.PopulateParameters(p);
         }
+    }
+    void* cb = nullptr;
+    p->Get(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &cb);
+    if (!cb) p->Set(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, reinterpret_cast<void*>(&bw_fallback_optimal_settings));
+    cb = nullptr;
+    p->Get(NVSDK_NGX_Parameter_DLSSGetStatsCallback, &cb);
+    if (!cb) p->Set(NVSDK_NGX_Parameter_DLSSGetStatsCallback, reinterpret_cast<void*>(&bw_fallback_get_stats));
+}
+
+static void patch_capability_params_vk(NVSDK_NGX_Parameter* p, VkDevice dev = VK_NULL_HANDLE) {
+    if (!p) return;
+    int avail = 0;
+    p->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &avail);
+    if (!avail) {
+        VkDeviceContext ctx{};
+        if (lookup_vk_device_context(dev, ctx) && g_direct_dlss.ensure_ready_vulkan(ctx, p) && g_direct_dlss.VK_PopulateParameters) {
+            g_direct_dlss.VK_PopulateParameters(p);
+            p->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &avail);
+        }
+    }
+    if (!avail) {
+        p->Set(NVSDK_NGX_Parameter_SuperSampling_Available, 1);
+        p->Set(NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, 0);
+        p->Set(NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, int(NVSDK_NGX_Result_Success));
     }
     void* cb = nullptr;
     p->Get(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &cb);
@@ -2078,7 +2707,9 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_CreateFeature(
         std::string gpu_nm;
         GpuArch arch = detect_gpu_arch_nvapi(gpu_nm);
         if (arch == GpuArch::SM120 || arch == GpuArch::SM89) {
-            bool weights_ok = engine_is_preset_m(pd.mode) ? ensure_model_m_loaded() : ensure_model_k_loaded();
+            bool weights_ok = engine_is_preset_l(pd.mode) ? ensure_model_l_loaded()
+                            : engine_is_preset_m(pd.mode) ? ensure_model_m_loaded()
+                            : ensure_model_k_loaded();
             if (weights_ok) skip_stock_create = true;
         }
     }
@@ -2423,7 +3054,9 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D11_CreateFeature(
         std::string gpu_nm;
         GpuArch arch = detect_gpu_arch_nvapi(gpu_nm);
         if (arch == GpuArch::SM120 || arch == GpuArch::SM89) {
-            bool weights_ok = engine_is_preset_m(pd.mode) ? ensure_model_m_loaded() : ensure_model_k_loaded();
+            bool weights_ok = engine_is_preset_l(pd.mode) ? ensure_model_l_loaded()
+                            : engine_is_preset_m(pd.mode) ? ensure_model_m_loaded()
+                            : ensure_model_k_loaded();
             if (weights_ok) skip_stock_create = true;
         }
     }
@@ -2578,6 +3211,528 @@ NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D11_Shutdown1(ID3D11Device* InDevice, un
     if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
     unsigned int dummy_left = 0;
     return fn(InDevice, OutNDevicesLeft ? OutNDevicesLeft : &dummy_left);
+}
+
+// =============================================================================
+// 7. Intercepted Vulkan NGX Exports (Core ABI verified against nvsdk_ngx_s.lib)
+// =============================================================================
+using PFN_VK_Init = NVSDK_NGX_Result (NVSDK_CONV*)(
+    unsigned long long, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice, NVSDK_NGX_Version);
+using PFN_VK_Init_Ext = NVSDK_NGX_Result (NVSDK_CONV*)(
+    unsigned long long, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice,
+    NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo*);
+using PFN_VK_Init_Ext2 = NVSDK_NGX_Result (NVSDK_CONV*)(
+    unsigned long long, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice,
+    PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr,
+    NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo*);
+using PFN_VK_Init_ProjectID = NVSDK_NGX_Result (NVSDK_CONV*)(
+    const char*, NVSDK_NGX_EngineType, const char*, const wchar_t*,
+    VkInstance, VkPhysicalDevice, VkDevice,
+    NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo*);
+using PFN_VK_Init_ProjectID_Ext = NVSDK_NGX_Result (NVSDK_CONV*)(
+    const char*, NVSDK_NGX_EngineType, const char*, const wchar_t*,
+    VkInstance, VkPhysicalDevice, VkDevice,
+    PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr,
+    NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo*);
+using PFN_VK_CreateFeature = NVSDK_NGX_Result (NVSDK_CONV*)(
+    VkCommandBuffer, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+using PFN_VK_CreateFeature1 = NVSDK_NGX_Result (NVSDK_CONV*)(
+    VkDevice, VkCommandBuffer, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+using PFN_VK_EvaluateFeature = NVSDK_NGX_Result (NVSDK_CONV*)(
+    VkCommandBuffer, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback);
+using PFN_VK_ReleaseFeature = NVSDK_NGX_Result (NVSDK_CONV*)(NVSDK_NGX_Handle*);
+using PFN_VK_Shutdown = NVSDK_NGX_Result (NVSDK_CONV*)(void);
+using PFN_VK_Shutdown1 = NVSDK_NGX_Result (NVSDK_CONV*)(VkDevice, unsigned int*);
+using PFN_VK_GetCapParams = NVSDK_NGX_Result (NVSDK_CONV*)(NVSDK_NGX_Parameter**);
+using PFN_VK_GetDevCapParams = NVSDK_NGX_Result (NVSDK_CONV*)(VkDevice, NVSDK_NGX_Parameter**);
+using PFN_VK_GetFeatReqs = NVSDK_NGX_Result (NVSDK_CONV*)(
+    VkInstance, VkPhysicalDevice, const NVSDK_NGX_FeatureDiscoveryInfo*, NVSDK_NGX_FeatureRequirement*);
+using PFN_VK_GetFeatDevExts = NVSDK_NGX_Result (NVSDK_CONV*)(
+    VkInstance, VkPhysicalDevice, const NVSDK_NGX_FeatureDiscoveryInfo*, uint32_t*, VkExtensionProperties**);
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements(
+    VkInstance Instance, VkPhysicalDevice PhysicalDevice,
+    const NVSDK_NGX_FeatureDiscoveryInfo* Discovery,
+    uint32_t* OutExtensionCount, VkExtensionProperties** OutExtensionProperties)
+{
+    if (Discovery && Discovery->ApplicationDataPath) {
+        record_init_context(Discovery->Identifier.v.ApplicationId, Discovery->ApplicationDataPath, Discovery->FeatureInfo);
+    }
+    auto fn = reinterpret_cast<PFN_VK_GetFeatDevExts>(bpk_resolve_real_export(61));
+    NVSDK_NGX_Result r = fn ? fn(Instance, PhysicalDevice, Discovery, OutExtensionCount, OutExtensionProperties)
+                            : NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    if (NVSDK_NGX_FAILED(r) && Discovery && Discovery->FeatureID == NVSDK_NGX_Feature_SuperSampling) {
+        static VkExtensionProperties s_fallback_exts[4] = {
+            { "VK_NVX_binary_import", 1u },
+            { "VK_NVX_image_view_handle", 1u },
+            { "VK_KHR_buffer_device_address", 1u },
+            { "VK_KHR_push_descriptor", 1u },
+        };
+        if (OutExtensionCount) *OutExtensionCount = 4u;
+        if (OutExtensionProperties) *OutExtensionProperties = s_fallback_exts;
+        r = NVSDK_NGX_Result_Success;
+    }
+    return r;
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_GetFeatureRequirements(
+    VkInstance Instance, VkPhysicalDevice PhysicalDevice,
+    const NVSDK_NGX_FeatureDiscoveryInfo* Discovery,
+    NVSDK_NGX_FeatureRequirement* OutSupported)
+{
+    if (Discovery && Discovery->ApplicationDataPath) {
+        record_init_context(Discovery->Identifier.v.ApplicationId, Discovery->ApplicationDataPath, Discovery->FeatureInfo);
+    }
+    auto fn = reinterpret_cast<PFN_VK_GetFeatReqs>(bpk_resolve_real_export(63));
+    NVSDK_NGX_Result r = fn ? fn(Instance, PhysicalDevice, Discovery, OutSupported)
+                            : NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    if (OutSupported && Discovery && (NVSDK_NGX_FAILED(r) || OutSupported->FeatureSupported != NVSDK_NGX_FeatureSupportResult_Supported)) {
+        if (Discovery->FeatureID == NVSDK_NGX_Feature_SuperSampling ||
+            Discovery->FeatureID == NVSDK_NGX_Feature_FrameGeneration ||
+            int(Discovery->FeatureID) == 13)
+        {
+            OutSupported->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
+            if (OutSupported->MinHWArchitecture == 0) OutSupported->MinHWArchitecture = 0x160u;
+            if (OutSupported->MinOSVersion[0] == '\0') std::strcpy(OutSupported->MinOSVersion, "10.0.19041");
+            r = NVSDK_NGX_Result_Success;
+        }
+    }
+    return r;
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_GetCapabilityParameters(NVSDK_NGX_Parameter** OutParameters) {
+    auto fn = reinterpret_cast<PFN_VK_GetCapParams>(bpk_resolve_real_export(59));
+    if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    NVSDK_NGX_Result r = fn(OutParameters);
+    if (NVSDK_NGX_SUCCEED(r) && OutParameters && *OutParameters) patch_capability_params_vk(*OutParameters, VK_NULL_HANDLE);
+    return r;
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_GetDeviceCapabilityParameters(VkDevice InDevice, NVSDK_NGX_Parameter** OutParameters) {
+    auto fn = reinterpret_cast<PFN_VK_GetDevCapParams>(bpk_resolve_real_export(60));
+    if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    NVSDK_NGX_Result r = fn(InDevice, OutParameters);
+    if (NVSDK_NGX_SUCCEED(r) && OutParameters && *OutParameters) patch_capability_params_vk(*OutParameters, InDevice);
+    return r;
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_GetParameters(NVSDK_NGX_Parameter** OutParameters) {
+    auto fn = reinterpret_cast<PFN_VK_GetCapParams>(bpk_resolve_real_export(64));
+    if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    NVSDK_NGX_Result r = fn(OutParameters);
+    if (NVSDK_NGX_SUCCEED(r) && OutParameters && *OutParameters) patch_capability_params_vk(*OutParameters, VK_NULL_HANDLE);
+    return r;
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_Init(
+    unsigned long long InApplicationId, const wchar_t* InApplicationDataPath,
+    VkInstance InInstance, VkPhysicalDevice InPD, VkDevice InDevice, NVSDK_NGX_Version InSDKVersion)
+{
+    record_init_context(InApplicationId, InApplicationDataPath, nullptr);
+    auto fn = reinterpret_cast<PFN_VK_Init>(bpk_resolve_real_export(66));
+    if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    NVSDK_NGX_Result r = fn(InApplicationId, InApplicationDataPath, InInstance, InPD, InDevice, InSDKVersion);
+    log_msg("NVSDK_NGX_VULKAN_Init(app=%llu, inst=%p, pd=%p, dev=%p, ver=0x%X) -> 0x%08X",
+            InApplicationId, InInstance, InPD, InDevice, unsigned(InSDKVersion), unsigned(r));
+    if (NVSDK_NGX_SUCCEED(r)) { record_vk_device_context(InInstance, InPD, InDevice, nullptr, nullptr); load_config_once(); }
+    return r;
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_Init_Ext(
+    unsigned long long InApplicationId, const wchar_t* InApplicationDataPath,
+    VkInstance InInstance, VkPhysicalDevice InPD, VkDevice InDevice,
+    NVSDK_NGX_Version InSDKVersion, const NVSDK_NGX_FeatureCommonInfo* InFeatureInfo)
+{
+    record_init_context(InApplicationId, InApplicationDataPath, InFeatureInfo);
+    auto fn = reinterpret_cast<PFN_VK_Init_Ext>(bpk_resolve_real_export(67));
+    if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    NVSDK_NGX_Result r = fn(InApplicationId, InApplicationDataPath, InInstance, InPD, InDevice, InSDKVersion, InFeatureInfo);
+    log_msg("NVSDK_NGX_VULKAN_Init_Ext(app=%llu, inst=%p, pd=%p, dev=%p, ver=0x%X) -> 0x%08X",
+            InApplicationId, InInstance, InPD, InDevice, unsigned(InSDKVersion), unsigned(r));
+    if (NVSDK_NGX_SUCCEED(r)) { record_vk_device_context(InInstance, InPD, InDevice, nullptr, nullptr); load_config_once(); }
+    return r;
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_Init_Ext2(
+    unsigned long long InApplicationId, const wchar_t* InApplicationDataPath,
+    VkInstance InInstance, VkPhysicalDevice InPD, VkDevice InDevice,
+    PFN_vkGetInstanceProcAddr InGIPA, PFN_vkGetDeviceProcAddr InGDPA,
+    NVSDK_NGX_Version InSDKVersion, const NVSDK_NGX_FeatureCommonInfo* InFeatureInfo)
+{
+    record_init_context(InApplicationId, InApplicationDataPath, InFeatureInfo);
+    auto fn = reinterpret_cast<PFN_VK_Init_Ext2>(bpk_resolve_real_export(68));
+    if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    NVSDK_NGX_Result r = fn(InApplicationId, InApplicationDataPath, InInstance, InPD, InDevice, InGIPA, InGDPA, InSDKVersion, InFeatureInfo);
+    log_msg("NVSDK_NGX_VULKAN_Init_Ext2(app=%llu, inst=%p, pd=%p, dev=%p, ver=0x%X) -> 0x%08X",
+            InApplicationId, InInstance, InPD, InDevice, unsigned(InSDKVersion), unsigned(r));
+    if (NVSDK_NGX_SUCCEED(r)) { record_vk_device_context(InInstance, InPD, InDevice, InGIPA, InGDPA); load_config_once(); }
+    return r;
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_Init_ProjectID(
+    const char* InProjectId, NVSDK_NGX_EngineType InEngineType, const char* InEngineVersion,
+    const wchar_t* InApplicationDataPath, VkInstance InInstance, VkPhysicalDevice InPD, VkDevice InDevice,
+    NVSDK_NGX_Version InSDKVersion, const NVSDK_NGX_FeatureCommonInfo* InFeatureInfo)
+{
+    record_init_context(0ull, InApplicationDataPath, InFeatureInfo);
+    auto fn = reinterpret_cast<PFN_VK_Init_ProjectID>(bpk_resolve_real_export(69));
+    if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    NVSDK_NGX_Result r = fn(InProjectId, InEngineType, InEngineVersion, InApplicationDataPath, InInstance, InPD, InDevice, InSDKVersion, InFeatureInfo);
+    log_msg("NVSDK_NGX_VULKAN_Init_ProjectID(proj=%s, inst=%p, pd=%p, dev=%p, ver=0x%X) -> 0x%08X",
+            InProjectId ? InProjectId : "(null)", InInstance, InPD, InDevice, unsigned(InSDKVersion), unsigned(r));
+    if (NVSDK_NGX_SUCCEED(r)) { record_vk_device_context(InInstance, InPD, InDevice, nullptr, nullptr); load_config_once(); }
+    return r;
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_Init_ProjectID_Ext(
+    const char* InProjectId, NVSDK_NGX_EngineType InEngineType, const char* InEngineVersion,
+    const wchar_t* InApplicationDataPath, VkInstance InInstance, VkPhysicalDevice InPD, VkDevice InDevice,
+    PFN_vkGetInstanceProcAddr InGIPA, PFN_vkGetDeviceProcAddr InGDPA,
+    NVSDK_NGX_Version InSDKVersion, const NVSDK_NGX_FeatureCommonInfo* InFeatureInfo)
+{
+    record_init_context(0ull, InApplicationDataPath, InFeatureInfo);
+    auto fn = reinterpret_cast<PFN_VK_Init_ProjectID_Ext>(bpk_resolve_real_export(70));
+    if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    NVSDK_NGX_Result r = fn(InProjectId, InEngineType, InEngineVersion, InApplicationDataPath,
+                            InInstance, InPD, InDevice, InGIPA, InGDPA, InSDKVersion, InFeatureInfo);
+    log_msg("NVSDK_NGX_VULKAN_Init_ProjectID_Ext(proj=%s, inst=%p, pd=%p, dev=%p, ver=0x%X) -> 0x%08X",
+            InProjectId ? InProjectId : "(null)", InInstance, InPD, InDevice, unsigned(InSDKVersion), unsigned(r));
+    if (NVSDK_NGX_SUCCEED(r)) { record_vk_device_context(InInstance, InPD, InDevice, InGIPA, InGDPA); load_config_once(); }
+    return r;
+}
+
+static NVSDK_NGX_Result vulkan_create_feature_impl(
+    VkDevice InDevice, VkCommandBuffer InCmdBuffer, NVSDK_NGX_Feature InFeatureID,
+    NVSDK_NGX_Parameter* InParameters, NVSDK_NGX_Handle** OutHandle, bool use_create1)
+{
+    PresetDecision pd{};
+    if (InFeatureID == NVSDK_NGX_Feature_SuperSampling && InParameters) {
+        pd = evaluate_preset_decision(InParameters);
+        log_preset_hints("Vulkan", InParameters, pd);
+    }
+
+    VkDeviceContext vk_ctx{};
+    bool has_vk_ctx = lookup_vk_device_context(InDevice, vk_ctx);
+
+    NVSDK_NGX_Result r = NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    bool synth_handle = false;
+    bool direct_snippet = false;
+    bool skip_stock_create = false;
+
+    if (InFeatureID == NVSDK_NGX_Feature_SuperSampling && pd.should_intercept && OutHandle && has_vk_ctx) {
+        std::string gpu_nm;
+        GpuArch arch = detect_gpu_arch_nvapi(gpu_nm);
+        if (arch == GpuArch::SM120 || arch == GpuArch::SM89) {
+            odd_vk::VkFuncs probe_vk{};
+            bool vk_ok = probe_vk.load(vk_ctx.inst, vk_ctx.dev, vk_ctx.gipa, vk_ctx.gdpa);
+            bool weights_ok = vk_ok && (engine_is_preset_m(pd.mode) ? ensure_model_m_loaded() : ensure_model_k_loaded());
+            if (weights_ok) skip_stock_create = true;
+        }
+    }
+
+    if (skip_stock_create) {
+        struct BwSynthHandle { unsigned int id; };
+        auto* sh = new BwSynthHandle{ g_synth_handle_id.fetch_add(1) };
+        *OutHandle = reinterpret_cast<NVSDK_NGX_Handle*>(sh);
+        synth_handle = true;
+        r = NVSDK_NGX_Result_Success;
+    } else {
+        ScopedPresetSanitizer sanitizer(InParameters, InFeatureID == NVSDK_NGX_Feature_SuperSampling && pd.should_intercept);
+        if (use_create1) {
+            auto fn1 = reinterpret_cast<PFN_VK_CreateFeature1>(bpk_resolve_real_export(56));
+            if (fn1) r = fn1(InDevice, InCmdBuffer, InFeatureID, InParameters, OutHandle);
+        } else {
+            auto fn0 = reinterpret_cast<PFN_VK_CreateFeature>(bpk_resolve_real_export(55));
+            if (fn0) r = fn0(InCmdBuffer, InFeatureID, InParameters, OutHandle);
+        }
+
+        if (NVSDK_NGX_FAILED(r) && InFeatureID == NVSDK_NGX_Feature_SuperSampling && OutHandle) {
+            if (has_vk_ctx && InParameters && g_direct_dlss.ensure_ready_vulkan(vk_ctx, InParameters)) {
+                NVSDK_NGX_Handle* sh = nullptr;
+                NVSDK_NGX_Result sr = (use_create1 && g_direct_dlss.VK_CreateFeature1)
+                    ? g_direct_dlss.VK_CreateFeature1(InDevice, InCmdBuffer, InFeatureID, InParameters, &sh)
+                    : (g_direct_dlss.VK_CreateFeature ? g_direct_dlss.VK_CreateFeature(InCmdBuffer, InFeatureID, InParameters, &sh)
+                                                      : NVSDK_NGX_Result_FAIL_FeatureNotSupported);
+                if (NVSDK_NGX_SUCCEED(sr) && sh) {
+                    *OutHandle = sh;
+                    direct_snippet = true;
+                    r = NVSDK_NGX_Result_Success;
+                }
+            }
+            if (!direct_snippet && has_vk_ctx) {
+                odd_vk::VkFuncs probe_vk{};
+                if (probe_vk.load(vk_ctx.inst, vk_ctx.dev, vk_ctx.gipa, vk_ctx.gdpa)) {
+                    struct BwSynthHandle { unsigned int id; };
+                    auto* sh = new BwSynthHandle{ g_synth_handle_id.fetch_add(1) };
+                    *OutHandle = reinterpret_cast<NVSDK_NGX_Handle*>(sh);
+                    synth_handle = true;
+                    r = NVSDK_NGX_Result_Success;
+                }
+            }
+        }
+    }
+
+    if (NVSDK_NGX_SUCCEED(r) && InFeatureID == NVSDK_NGX_Feature_SuperSampling && OutHandle && *OutHandle) {
+        auto inst = std::make_unique<DlssVulkanInstance>();
+        inst->handle = *OutHandle;
+        inst->owns_synthetic_handle = synth_handle;
+        inst->uses_direct_snippet = direct_snippet;
+        inst->vk_ctx = vk_ctx;
+        inst->max_rw = int(get_param_ui(InParameters, NVSDK_NGX_Parameter_Width, 0));
+        inst->max_rh = int(get_param_ui(InParameters, NVSDK_NGX_Parameter_Height, 0));
+        inst->ow     = int(get_param_ui(InParameters, NVSDK_NGX_Parameter_OutWidth, 0));
+        inst->oh     = int(get_param_ui(InParameters, NVSDK_NGX_Parameter_OutHeight, 0));
+        inst->create_flags   = get_param_i(InParameters, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, 0);
+        inst->is_hdr         = (inst->create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0;
+        inst->mv_low_res     = (inst->create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+        inst->mv_jittered    = (inst->create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+        inst->depth_inverted = (inst->create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+        inst->auto_exposure  = (inst->create_flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0;
+
+        inst->preset_intercept = pd.should_intercept || synth_handle;
+        inst->requested_preset = pd.preset;
+        inst->mode = pd.should_intercept ? pd.mode : EngineMode::PresetK_FP8;
+
+        log_msg("CreateFeature(Vulkan SuperSampling, handle=%p, dev=%p): %dx%d -> %dx%d Preset=%u (PQ=%d) -> %s",
+                *OutHandle, inst->vk_ctx.dev, inst->max_rw, inst->max_rh, inst->ow, inst->oh, pd.preset, pd.pq,
+                inst->preset_intercept ? engine_mode_name(inst->mode) : "STOCK NVIDIA DLSS passthrough");
+
+        std::lock_guard<std::mutex> lk(g_vk_mtx);
+        g_vk_instances[*OutHandle] = std::move(inst);
+    }
+    g_last_breadcrumb.store("create_vk_returned");
+    return r;
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_CreateFeature(
+    VkCommandBuffer InCmdBuffer, NVSDK_NGX_Feature InFeatureID,
+    NVSDK_NGX_Parameter* InParameters, NVSDK_NGX_Handle** OutHandle)
+{
+    return vulkan_create_feature_impl(VK_NULL_HANDLE, InCmdBuffer, InFeatureID, InParameters, OutHandle, false);
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_CreateFeature1(
+    VkDevice InDevice, VkCommandBuffer InCmdBuffer, NVSDK_NGX_Feature InFeatureID,
+    NVSDK_NGX_Parameter* InParameters, NVSDK_NGX_Handle** OutHandle)
+{
+    return vulkan_create_feature_impl(InDevice, InCmdBuffer, InFeatureID, InParameters, OutHandle, true);
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_EvaluateFeature(
+    VkCommandBuffer InCmdBuffer, const NVSDK_NGX_Handle* InFeatureHandle,
+    const NVSDK_NGX_Parameter* InParameters, PFN_NVSDK_NGX_ProgressCallback InCallback)
+{
+    DlssVulkanInstance* inst = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_vk_mtx);
+        auto it = g_vk_instances.find(InFeatureHandle);
+        if (it != g_vk_instances.end()) inst = it->second.get();
+    }
+    if (inst && ((inst->preset_intercept && g_use_blackwell.load(std::memory_order_relaxed)) || inst->owns_synthetic_handle)) {
+        if (eval_blackwell_vulkan(*inst, InCmdBuffer, InParameters)) {
+            return NVSDK_NGX_Result_Success;
+        }
+        inst->last_was_blackwell = false;
+        if (inst->owns_synthetic_handle) return NVSDK_NGX_Result_Success;
+    } else if (inst) {
+        inst->last_was_blackwell = false;
+        if (inst->uses_direct_snippet && g_direct_dlss.VK_EvaluateFeature) {
+            return g_direct_dlss.VK_EvaluateFeature(InCmdBuffer, InFeatureHandle, InParameters, InCallback);
+        }
+    }
+    auto fn = reinterpret_cast<PFN_VK_EvaluateFeature>(bpk_resolve_real_export(58));
+    if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    return fn(InCmdBuffer, InFeatureHandle, InParameters, InCallback);
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_ReleaseFeature(NVSDK_NGX_Handle* InHandle) {
+    bool was_synth = false, was_direct = false;
+    {
+        std::lock_guard<std::mutex> lk(g_vk_mtx);
+        auto it = g_vk_instances.find(InHandle);
+        if (it != g_vk_instances.end()) {
+            was_synth  = it->second->owns_synthetic_handle;
+            was_direct = it->second->uses_direct_snippet;
+            it->second->destroy();
+            g_vk_instances.erase(it);
+        }
+    }
+    if (was_synth) { delete reinterpret_cast<unsigned int*>(InHandle); return NVSDK_NGX_Result_Success; }
+    if (was_direct && g_direct_dlss.VK_ReleaseFeature) return g_direct_dlss.VK_ReleaseFeature(InHandle);
+    auto fn = reinterpret_cast<PFN_VK_ReleaseFeature>(bpk_resolve_real_export(71));
+    if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    return fn(InHandle);
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_Shutdown(void) {
+    {
+        std::lock_guard<std::mutex> lk(g_vk_mtx);
+        for (auto& kv : g_vk_instances) kv.second->destroy();
+        g_vk_instances.clear();
+    }
+    g_direct_dlss.shutdown_device_vulkan(VK_NULL_HANDLE);
+    {
+        std::lock_guard<std::mutex> lk(g_vk_ctx_mtx);
+        g_vk_devices.clear();
+        g_last_vk_device = VK_NULL_HANDLE;
+    }
+    auto fn = reinterpret_cast<PFN_VK_Shutdown>(bpk_resolve_real_export(73));
+    if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    return fn();
+}
+
+NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_Shutdown1(VkDevice InDevice, unsigned int* OutNDevicesLeft) {
+    {
+        std::lock_guard<std::mutex> lk(g_vk_mtx);
+        for (auto it = g_vk_instances.begin(); it != g_vk_instances.end(); ) {
+            if (!InDevice || it->second->vk_ctx.dev == InDevice) {
+                it->second->destroy();
+                it = g_vk_instances.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    g_direct_dlss.shutdown_device_vulkan(InDevice);
+    {
+        std::lock_guard<std::mutex> lk(g_vk_ctx_mtx);
+        if (!InDevice) {
+            g_vk_devices.clear();
+            g_last_vk_device = VK_NULL_HANDLE;
+        } else {
+            g_vk_devices.erase(InDevice);
+            if (g_last_vk_device == InDevice) {
+                g_last_vk_device = g_vk_devices.empty() ? VK_NULL_HANDLE : g_vk_devices.begin()->first;
+            }
+        }
+    }
+    auto fn = reinterpret_cast<PFN_VK_Shutdown1>(bpk_resolve_real_export(74));
+    if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    unsigned int dummy_left = 0;
+    return fn(InDevice, OutNDevicesLeft ? OutNDevicesLeft : &dummy_left);
+}
+
+// =============================================================================
+// 8. OptiScaler Custom Upscaler Plugin API (OptiPluginInit + Snippet Version)
+// =============================================================================
+static void opti_load_settings() {
+    if (!g_opti_api || !g_opti_plugin) return;
+    int32_t preset = g_opti_api->GetInt(g_opti_plugin, "Preset", 0);
+    if (preset < 0 || preset >= kOptiPresetCount) preset = 0;
+    g_opti_preset_idx.store(preset, std::memory_order_relaxed);
+    bool en = g_opti_api->GetBool(g_opti_plugin, "Enabled", true);
+    g_use_blackwell.store(en, std::memory_order_relaxed);
+    g_opti_unsaved = false;
+}
+
+static void draw_odd_dlss_tab(void* /*userData*/) {
+    if (!g_opti_api || !g_opti_plugin) return;
+    const OptiPluginApi* a = g_opti_api;
+
+    a->Section("ODD DLSS v2.0 — Preset Selection");
+
+    int32_t cur = g_opti_preset_idx.load(std::memory_order_relaxed);
+    if (a->Combo("Preset", &cur, kOptiPresetNames, kOptiPresetCount, nullptr)) {
+        if (cur < 0 || cur >= kOptiPresetCount) cur = 0;
+        g_opti_preset_idx.store(cur, std::memory_order_relaxed);
+        a->SetInt(g_opti_plugin, "Preset", cur);
+        g_opti_unsaved = true;
+        if (OPTI_API_HAS(a, ReInitUpscalers)) {
+            a->ReInitUpscalers(g_opti_plugin);
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Switched preset to '%s'", kOptiPresetNames[cur]);
+        a->Log(g_opti_plugin, OptiLog_Info, msg);
+    }
+    a->ItemTooltip("Choose the active ODD DLSS FP8 neural upscaling preset.\nApplies immediately on the next frame.");
+
+    if (cur >= 0 && cur < kOptiPresetCount) {
+        a->TextDisabled(kOptiPresetDescs[cur]);
+    }
+
+    a->Spacing();
+    bool en = g_use_blackwell.load(std::memory_order_relaxed);
+    if (a->Checkbox("Enable ODD DLSS", &en)) {
+        g_use_blackwell.store(en, std::memory_order_relaxed);
+        a->SetBool(g_opti_plugin, "Enabled", en);
+        g_opti_unsaved = true;
+    }
+    a->ItemTooltip("Uncheck to fall back to stock NVIDIA DLSS (when available) for A/B comparison.");
+
+    a->Section("Live Status");
+    {
+        std::lock_guard<std::mutex> lk(g_status_mtx);
+        char line[256];
+        snprintf(line, sizeof(line), "Active Engine: %s (%s)", g_status_engine.c_str(), g_status_api.c_str());
+        a->Text(line);
+        snprintf(line, sizeof(line), "Resolution: %s | GPU: %s", g_status_res.c_str(), g_status_gpu.c_str());
+        a->TextDisabled(line);
+    }
+    {
+        char wline[256];
+        snprintf(wline, sizeof(wline), "Weights Cached: K=%s  M=%s  L=%s",
+                 g_model_k_loaded ? "Ready" : "On-demand",
+                 g_model_m_loaded ? "Ready" : "On-demand",
+                 g_model_l_loaded ? "Ready" : "On-demand");
+        a->TextDisabled(wline);
+    }
+
+    a->Section("Settings");
+    if (g_opti_unsaved) {
+        a->TextColored(1.0f, 0.8f, 0.0f, 1.0f, "Unsaved changes (click Save or OptiScaler's Save INI)");
+    } else {
+        a->TextDisabled("Settings saved in OptiScaler.ini [Plugin.ODD DLSS]");
+    }
+    a->Spacing();
+    if (a->Button("Apply Now")) {
+        if (OPTI_API_HAS(a, ReInitUpscalers)) a->ReInitUpscalers(g_opti_plugin);
+    }
+    a->SameLine();
+    if (a->Button("Save")) {
+        if (a->SaveSettings(g_opti_plugin)) {
+            g_opti_unsaved = false;
+            a->Log(g_opti_plugin, OptiLog_Info, "Saved ODD DLSS settings to OptiScaler.ini");
+        }
+    }
+    a->SameLine();
+    if (a->Button("Reload")) {
+        opti_load_settings();
+        if (OPTI_API_HAS(a, ReInitUpscalers)) a->ReInitUpscalers(g_opti_plugin);
+    }
+    a->SameLine();
+    if (a->Button("Defaults")) {
+        a->ResetValue(g_opti_plugin, "Preset");
+        a->ResetValue(g_opti_plugin, "Enabled");
+        opti_load_settings();
+        g_opti_unsaved = true;
+        if (OPTI_API_HAS(a, ReInitUpscalers)) a->ReInitUpscalers(g_opti_plugin);
+    }
+}
+
+uint32_t NVSDK_NGX_GetSnippetVersion(void) {
+    return 0x00020000u; // ODD DLSS v2.0.0
+}
+
+bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
+    if (!api || !plugin) return false;
+    g_opti_api = api;
+    g_opti_plugin = plugin;
+    g_opti_plugin_active.store(true, std::memory_order_relaxed);
+    opti_load_settings();
+    if (api->RegisterTab) {
+        api->RegisterTab(plugin, "ODD DLSS", "Blackwell/Ada FP8 DLSS 4 & 4.5 (K / M / L)", draw_odd_dlss_tab, nullptr);
+    }
+    if (api->Log) {
+        int32_t cur = g_opti_preset_idx.load(std::memory_order_relaxed);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "ODD DLSS v2.0 initialized (Preset='%s')",
+                 (cur >= 0 && cur < kOptiPresetCount) ? kOptiPresetNames[cur] : "K (FP8)");
+        api->Log(plugin, OptiLog_Info, msg);
+    }
+    log_msg("OptiPluginInit succeeded (OptiScaler API v%u, Preset='%s')",
+            api->version,
+            kOptiPresetNames[std::clamp(g_opti_preset_idx.load(std::memory_order_relaxed), 0, kOptiPresetCount - 1)]);
+    return true;
 }
 
 } // extern "C"

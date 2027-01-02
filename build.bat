@@ -119,13 +119,18 @@ cl /nologo /O2 /EHsc /MT /std:c++20 /DNDEBUG /DBPK_EXTRACT_LIB /D_CRT_SECURE_NO_
 if errorlevel 1 exit /b 1
 cl /nologo /O2 /EHsc /MT /std:c++20 /DNDEBUG /DBPM_EXTRACT_LIB /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /I src\preset_m /c src\preset_m\bpm_extract.cpp /Fo:build\bpm_extract_lib.obj
 if errorlevel 1 exit /b 1
-
-echo === Link out\nvngx.dll ===
-link /nologo /DLL /DEBUG:NONE /PDBALTPATH:none /DEF:src\nvngx.def /OUT:out\nvngx.dll /IMPLIB:build\nvngx.lib build\blackwell_combined_nvngx.obj build\bpk_extract_lib.obj build\bpm_extract_lib.obj build\nvngx_forward.obj build\nvngx_assets.res d3d12.lib d3d11.lib dxguid.lib advapi32.lib user32.lib
+cl /nologo /O2 /EHsc /MT /std:c++20 /DNDEBUG /DBPL_EXTRACT_LIB /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /I src\preset_l /c src\preset_l\bpl_extract.cpp /Fo:build\bpl_extract_lib.obj
 if errorlevel 1 exit /b 1
 
+echo === Link out\nvngx.dll ===
+link /nologo /DLL /DEBUG:NONE /PDBALTPATH:none /DEF:src\nvngx.def /OUT:out\nvngx.dll /IMPLIB:build\nvngx.lib build\blackwell_combined_nvngx.obj build\bpk_extract_lib.obj build\bpm_extract_lib.obj build\bpl_extract_lib.obj build\nvngx_forward.obj build\nvngx_assets.res d3d12.lib d3d11.lib dxguid.lib advapi32.lib user32.lib
+if errorlevel 1 exit /b 1
+
+if not exist "out\custom\ODD DLSS\dlss" mkdir "out\custom\ODD DLSS\dlss"
+copy /Y out\nvngx.dll "out\custom\ODD DLSS\dlss\nvngx.dll" >nul
+
 echo.
-echo === BUILD OK: out\nvngx.dll ^(SM89=%BUILD_SM89% SM120=%BUILD_SM120%^) ===
+echo === BUILD OK: out\nvngx.dll + out\custom\ODD DLSS\dlss\nvngx.dll ^(SM89=%BUILD_SM89% SM120=%BUILD_SM120%^) ===
 exit /b 0
 
 :build_cubins
@@ -154,5 +159,21 @@ if errorlevel 1 exit /b 1
 powershell -NoProfile -Command "(Get-Content 'build\preset_m_%TAG%_fast.ptx' -Raw) -replace '\.target %CUDA_ARCH%\b', '.target %CUDA_ARCH%, texmode_independent' | Set-Content 'build\preset_m_%TAG%_fast.ptx' -NoNewline"
 if errorlevel 1 exit /b 1
 ptxas -O3 -arch=%CUDA_ARCH% build\preset_m_%TAG%_fast.ptx -o build\preset_m_%TAG%_fast.cubin
+if errorlevel 1 exit /b 1
+
+echo === Compile Preset L Exact %CUDA_ARCH% CUBIN ===
+nvcc -ptx -O3 -std=c++20 -arch=%CUDA_ARCH% --use_fast_math -diag-suppress 68,177 -I src\preset_l src\preset_l\cubin_kernels_l.cu -o build\preset_l_%TAG%.ptx
+if errorlevel 1 exit /b 1
+powershell -NoProfile -Command "(Get-Content 'build\preset_l_%TAG%.ptx' -Raw) -replace '\.target %CUDA_ARCH%\b', '.target %CUDA_ARCH%, texmode_independent' | Set-Content 'build\preset_l_%TAG%.ptx' -NoNewline"
+if errorlevel 1 exit /b 1
+ptxas -O3 -arch=%CUDA_ARCH% -v build\preset_l_%TAG%.ptx -o build\preset_l_%TAG%.cubin
+if errorlevel 1 exit /b 1
+
+echo === Compile Preset L Fast (Turbo) %CUDA_ARCH% CUBIN ===
+nvcc -ptx -O3 -std=c++20 -arch=%CUDA_ARCH% --use_fast_math -DBPL_POST_SPLAT_MODE=2 -DBPL_POST_1TAP=1 -DBPL_POST_SKIP_H2=1 -DBPL_SKIP_DISP4B=1 -DBPL_OUT_TEX_MODE=1 -diag-suppress 68,177 -I src\preset_l src\preset_l\cubin_kernels_l.cu -o build\preset_l_%TAG%_fast.ptx
+if errorlevel 1 exit /b 1
+powershell -NoProfile -Command "(Get-Content 'build\preset_l_%TAG%_fast.ptx' -Raw) -replace '\.target %CUDA_ARCH%\b', '.target %CUDA_ARCH%, texmode_independent' | Set-Content 'build\preset_l_%TAG%_fast.ptx' -NoNewline"
+if errorlevel 1 exit /b 1
+ptxas -O3 -arch=%CUDA_ARCH% -v build\preset_l_%TAG%_fast.ptx -o build\preset_l_%TAG%_fast.cubin
 if errorlevel 1 exit /b 1
 exit /b 0

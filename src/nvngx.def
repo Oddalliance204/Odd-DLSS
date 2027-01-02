@@ -75,3 +75,5 @@ EXPORTS
     NVSDK_NGX_VULKAN_RequiredExtensions
     NVSDK_NGX_VULKAN_Shutdown
     NVSDK_NGX_VULKAN_Shutdown1
+    NVSDK_NGX_GetSnippetVersion
+    OptiPluginInit
