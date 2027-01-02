@@ -126,11 +126,11 @@ echo === Link out\nvngx.dll ===
 link /nologo /DLL /DEBUG:NONE /PDBALTPATH:none /DEF:src\nvngx.def /OUT:out\nvngx.dll /IMPLIB:build\nvngx.lib build\blackwell_combined_nvngx.obj build\bpk_extract_lib.obj build\bpm_extract_lib.obj build\bpl_extract_lib.obj build\nvngx_forward.obj build\nvngx_assets.res d3d12.lib d3d11.lib dxguid.lib advapi32.lib user32.lib
 if errorlevel 1 exit /b 1
 
-if not exist "out\custom\ODD DLSS\dlss" mkdir "out\custom\ODD DLSS\dlss"
-copy /Y out\nvngx.dll "out\custom\ODD DLSS\dlss\nvngx.dll" >nul
+if not exist "out\OptiScaler\custom\ODD DLSS\dlss" mkdir "out\OptiScaler\custom\ODD DLSS\dlss"
+copy /Y out\nvngx.dll "out\OptiScaler\custom\ODD DLSS\dlss\nvngx.dll" >nul
 
 echo.
-echo === BUILD OK: out\nvngx.dll + out\custom\ODD DLSS\dlss\nvngx.dll ^(SM89=%BUILD_SM89% SM120=%BUILD_SM120%^) ===
+echo === BUILD OK: out\nvngx.dll + out\OptiScaler\custom\ODD DLSS\dlss\nvngx.dll ^(SM89=%BUILD_SM89% SM120=%BUILD_SM120%^) ===
 exit /b 0
 
 :build_cubins

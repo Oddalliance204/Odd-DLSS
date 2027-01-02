@@ -16,7 +16,7 @@ Faster **DLSS 4 Preset K**, **DLSS 4.5 Preset M**, and **DLSS 4.5 Preset L** opt
 
 ## Quick Setup — OptiScaler `v10.0.1+` (Recommended)
 
-> **Requires OptiScaler `v10.0.1` or above** (the current latest OptiScaler test builds with the `custom\` upscaler loader and Plugin SDK sidebar) for the **`ODD DLSS`** upscaler dropdown entry and **`ODD DLSS`** sidebar preset menu.  
+> **Requires OptiScaler `v10.0.1` or above** (the current latest OptiScaler test builds with the `OptiScaler\custom\` upscaler loader and Plugin SDK sidebar) for the **`ODD DLSS`** upscaler dropdown entry and **`ODD DLSS`** sidebar preset menu.  
 > *(Still on **OptiScaler `v0.9.5`**? Use the [Legacy `v0.9.5` Setup](#legacy-setup--optiscaler-v095) below.)*
 
 1. **Install OptiScaler `v10.0.1` or above** into your game folder (keep the game's original `nvngx_dlss.dll` `310.5+` untouched).
@@ -25,6 +25,7 @@ Faster **DLSS 4 Preset K**, **DLSS 4.5 Preset M**, and **DLSS 4.5 Preset L** opt
    ```
    <GameFolder>\OptiScaler\custom\ODD DLSS\dlss\nvngx.dll
    ```
+   *(If your OptiScaler setup does not have an `OptiScaler\` subfolder and uses a root `custom\` folder instead, place `ODD DLSS\dlss\nvngx.dll` inside `<GameFolder>\custom\`.)*
 3. **Launch the game** → press **`Insert`** to open OptiScaler (`v10.0.1+`):
    - In the **Upscaling** tab → **Upscalers**, select **`ODD DLSS`**.
    - In the **left sidebar** (below `Status`), click the **`ODD DLSS`** tab.
@@ -37,7 +38,7 @@ Faster **DLSS 4 Preset K**, **DLSS 4.5 Preset M**, and **DLSS 4.5 Preset L** opt
 
 OptiScaler `v0.9.5` does not include the `custom\` loader or Plugin SDK sidebar. All 5 engines still work using the same `nvngx.dll`:
 
-1. Copy `nvngx.dll` (from `custom\ODD DLSS\dlss\nvngx.dll`) directly into the **root game folder** (next to the game `.exe` and stock `nvngx_dlss.dll` `310.5+`).
+1. Copy `nvngx.dll` (from `OptiScaler\custom\ODD DLSS\dlss\nvngx.dll`) directly into the **root game folder** (next to the game `.exe` and stock `nvngx_dlss.dll` `310.5+`).
 2. Launch the game → press **`Insert`** → enable **Render Presets Override** → pick:
    - **Preset A (`1`)** → **`K (FP8)`**
    - **Preset B (`2`)** → **`Exact L`**
@@ -71,7 +72,7 @@ OptiScaler `v0.9.5` does not include the `custom\` loader or Plugin SDK sidebar.
   - `nvngx.dll` embeds native `SM 12.0` and `SM 8.9` CUBINs for all 5 presets (zero register spills on Preset L across both architectures) and auto-selects the right architecture at runtime via NVAPI.
 - **API:** Native **DirectX 12 (`D3D12`)**, native **DirectX 11 (`D3D11`)**, and **Vulkan** (via OptiScaler's `DLSS_on12` bridge).
 - **OptiScaler:** **Latest OptiScaler test build `v10.0.1` and above** required for the custom `ODD DLSS` upscaler dropdown & `ODD DLSS` sidebar tab (`v0.9.5` supported via legacy root `nvngx.dll` + Render Presets Override).
-- **Frame Generation:** Stock `DLSS-G`, `XeFG`, and `FSR FG` stay 100% untouched when installed under `custom\ODD DLSS\dlss\`.
+- **Frame Generation:** Stock `DLSS-G`, `XeFG`, and `FSR FG` stay 100% untouched when installed under `OptiScaler\custom\ODD DLSS\dlss\`.
 - **Single-player games only** — never drop unsigned DLLs into multiplayer/anti-cheat games.
 - **No NVIDIA weights redistributed** — weights are extracted automatically once locally from your own `nvngx_dlss.dll` (`310.5+`) and cached in `%LOCALAPPDATA%\OddDLSS\`.
 
@@ -91,7 +92,7 @@ cd Odd-DLSS
 git clone --depth 1 https://github.com/NVIDIA/DLSS third_party\DLSS
 build.bat
 ```
-The compiled single-file DLL is written to both `out\nvngx.dll` and `out\custom\ODD DLSS\dlss\nvngx.dll`.
+The compiled single-file DLL is written to both `out\nvngx.dll` and `out\OptiScaler\custom\ODD DLSS\dlss\nvngx.dll`.
 
 ---
 

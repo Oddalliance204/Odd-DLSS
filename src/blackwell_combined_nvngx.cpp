@@ -752,10 +752,10 @@ std::vector<std::string> find_stock_dlss_dll_candidates() {
         wchar_t mpath[MAX_PATH] = {};
         if (GetModuleFileNameW(hm, mpath, MAX_PATH) > 0) push_unique(mpath);
     }
-    // 2. Next to our nvngx.dll (and up to 3 parent dirs for custom\ODD DLSS\dlss\nvngx.dll!)
+    // 2. Next to our nvngx.dll (and up to 5 parent dirs for OptiScaler\custom\ODD DLSS\dlss\nvngx.dll!)
     if (!g_self_dir.empty()) {
         std::wstring d = g_self_dir;
-        for (int up = 0; up < 4 && !d.empty(); ++up) {
+        for (int up = 0; up < 6 && !d.empty(); ++up) {
             push_unique(d + L"\\nvngx_dlss.dll");
             d = get_parent_dir(d);
         }
