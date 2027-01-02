@@ -23,7 +23,7 @@ Faster **DLSS 4 Preset K**, **DLSS 4.5 Preset M**, and **DLSS 4.5 Preset L** opt
    - *Upgrading from ODD DLSS `v1.2`?* Delete any old `nvngx.dll` in the root game folder and set `NvngxPath=auto` in `OptiScaler.ini` so stock `DLSS` stays untouched.
 2. **Download** `Odd-DLSS-v2.0.zip` from [Releases](../../releases) and **extract it directly into your game folder** so the DLL sits at:
    ```
-   <GameFolder>\custom\ODD DLSS\dlss\nvngx.dll
+   <GameFolder>\OptiScaler\custom\ODD DLSS\dlss\nvngx.dll
    ```
 3. **Launch the game** → press **`Insert`** to open OptiScaler (`v10.0.1+`):
    - In the **Upscaling** tab → **Upscalers**, select **`ODD DLSS`**.
